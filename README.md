@@ -128,6 +128,7 @@ Alexandria does **not** include an LLM — it connects to one over an API. Befor
 | [LM Studio](https://lmstudio.ai/) | `http://localhost:1234/v1` | Download, load a model, start server |
 | [Ollama](https://ollama.ai/) | `http://localhost:11434/v1` | `ollama run qwen3` |
 | [OpenAI API](https://platform.openai.com/) | `https://api.openai.com/v1` | Get an API key |
+| MiniMax M4 | Global or China preset in Configuration | Enter the API key for the selected region |
 
 If the LLM server isn't running when you click "Generate Script", the generation will fail. Check the Pinokio terminal for error details.
 

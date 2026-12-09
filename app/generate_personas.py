@@ -7,6 +7,7 @@ import argparse
 import shutil
 import tempfile
 from openai import OpenAI
+from llm_sampling import sampling_options
 
 from tts import TTSEngine, sanitize_filename
 from utils import atomic_json_write as _atomic_json_write
@@ -215,8 +216,8 @@ def _resolve_aliases_batch(client, model_name, speakers_info, existing_names):
                 {"role": "system", "content": "You are a precise casting director. You output ONLY valid JSON."},
                 {"role": "user", "content": prompt}
             ],
-            temperature=0.1,
             max_tokens=max(1500, len(speakers_info) * 80),
+            **sampling_options(client, model_name, temperature=0.1),
         )
         result = extract_json_object(response.choices[0].message.content.strip())
         if isinstance(result, dict):
@@ -541,8 +542,8 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
                     {"role": "system", "content": "You produce concise JSON only."},
                     {"role": "user", "content": prompt}
                 ],
-                temperature=0.2,
                 max_tokens=4000,
+                **sampling_options(client, model_name, temperature=0.2),
             )
             raw_content = response.choices[0].message.content.strip()
             parsed = extract_json_object(raw_content)
@@ -595,8 +596,8 @@ def run_advanced_persona_generation(script, selected_speakers, samples, voice_co
                     {"role": "system", "content": system_prompt or "You produce concise JSON only."},
                     {"role": "user", "content": _compile_character_prompt(ref, advanced_prompt)}
                 ],
-                temperature=0.25,
                 max_tokens=600,
+                **sampling_options(client, model_name, temperature=0.25),
             )
             parsed = extract_json_object(response.choices[0].message.content.strip())
             if parsed:
@@ -836,8 +837,8 @@ def main():
                     {"role": "system", "content": persona_system},
                     {"role": "user", "content": user_prompt}
                 ],
-                temperature=0.3,
                 max_tokens=400,
+                **sampling_options(client, model_name, temperature=0.3),
             )
 
             text = response.choices[0].message.content.strip()

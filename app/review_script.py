@@ -4,6 +4,7 @@ import json
 import re
 import argparse
 from openai import OpenAI
+from llm_sampling import sampling_options
 from review_prompts import REVIEW_SYSTEM_PROMPT, REVIEW_USER_PROMPT
 from generate_script import clean_json_string, repair_json_array, salvage_json_entries
 
@@ -107,17 +108,20 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
-                temperature=temperature,
-                top_p=top_p,
-                presence_penalty=presence_penalty,
                 max_tokens=max_tokens,
-                extra_body={
-                    k: v for k, v in {
-                        "top_k": top_k,
-                        "min_p": min_p,
-                        "banned_tokens": banned_tokens if banned_tokens else None,
-                    }.items() if v is not None
-                }
+                **sampling_options(
+                    client, model_name,
+                    temperature=temperature,
+                    top_p=top_p,
+                    presence_penalty=presence_penalty,
+                    extra_body={
+                        k: v for k, v in {
+                            "top_k": top_k,
+                            "min_p": min_p,
+                            "banned_tokens": banned_tokens if banned_tokens else None,
+                        }.items() if v is not None
+                    }
+                ),
             )
 
             choice = response.choices[0]
