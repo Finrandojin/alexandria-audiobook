@@ -99,6 +99,12 @@
                     <form id="config-form">
                         <h5 class="mb-3">LLM Settings (Script Generation)</h5>
                         <div class="mb-3">
+                            <button type="button" class="btn btn-sm btn-outline-secondary"
+                                    onclick="applyMiniMaxPreset('https://api.minimax.io/v1')">MiniMax M4 (Global)</button>
+                            <button type="button" class="btn btn-sm btn-outline-secondary"
+                                    onclick="applyMiniMaxPreset('https://api.minimax.cn/v1')">MiniMax M4 (China)</button>
+                        </div>
+                        <div class="mb-3">
                             <label class="form-label">Base URL</label>
                             <input type="text" class="form-control" id="llm-url" placeholder="http://localhost:1234/v1">
                             <div class="form-text">URL for your OpenAI-compatible server (LM Studio, Ollama, etc.)</div>
@@ -1165,6 +1171,11 @@
             document.getElementById('tts-url-group').style.display = mode === 'external' ? '' : 'none';
             document.getElementById('tts-device-group').style.display = mode === 'local' ? '' : 'none';
             document.getElementById('tts-local-options').style.display = mode === 'local' ? '' : 'none';
+        }
+
+        function applyMiniMaxPreset(baseUrl) {
+            document.getElementById('llm-url').value = baseUrl;
+            document.getElementById('llm-model').value = 'MiniMax-M4';
         }
 
         async function loadConfig() {

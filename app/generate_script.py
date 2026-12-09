@@ -4,6 +4,7 @@ import json
 import re
 import argparse
 from openai import OpenAI
+from llm_sampling import sampling_options
 from default_prompts import DEFAULT_SYSTEM_PROMPT, DEFAULT_USER_PROMPT
 
 # Cap for single-speaker mode: entries at this size pass through
@@ -271,17 +272,20 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
-                temperature=temperature,
-                top_p=top_p,
-                presence_penalty=presence_penalty,
                 max_tokens=max_tokens,
-                extra_body={
-                    k: v for k, v in {
-                        "top_k": top_k if top_k else None,
-                        "min_p": min_p if min_p else None,
-                        "banned_tokens": banned_tokens if banned_tokens else None,
-                    }.items() if v is not None
-                }
+                **sampling_options(
+                    client, model_name,
+                    temperature=temperature,
+                    top_p=top_p,
+                    presence_penalty=presence_penalty,
+                    extra_body={
+                        k: v for k, v in {
+                            "top_k": top_k if top_k else None,
+                            "min_p": min_p if min_p else None,
+                            "banned_tokens": banned_tokens if banned_tokens else None,
+                        }.items() if v is not None
+                    }
+                ),
             )
 
             choice = response.choices[0]

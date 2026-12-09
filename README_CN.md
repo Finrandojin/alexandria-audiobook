@@ -113,6 +113,7 @@ Alexandria **不包含** LLM — 它通过 API 连接到外部 LLM。在生成�
 | [LM Studio](https://lmstudio.ai/) | `http://localhost:1234/v1` | 下载安装，加载模型，启动服务器 |
 | [Ollama](https://ollama.ai/) | `http://localhost:11434/v1` | 安装后运行 `ollama run qwen3` |
 | [OpenAI API](https://platform.openai.com/) | `https://api.openai.com/v1` | 获取 API Key |
+| MiniMax M4 | 在配置页选择全球或中国区预设 | 填写对应区域的 API Key |
 
 如果在点击"Generate Script"时 LLM 服务器未运行，生成将会失败。请查看 Pinokio 终端获取错误详情。
 
