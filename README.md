@@ -8,6 +8,14 @@ English | [中文](README_CN.md)
 
 Transform any book or novel into a fully-voiced audiobook using AI-powered script annotation and text-to-speech. Features a built-in Qwen3-TTS engine with batch processing and a browser-based editor for fine-tuning every line before final export.
 
+### Fish Audio cloud voices
+
+Select **Fish Audio** in TTS Settings, enter an API key, choose a model, and save the settings. In Voices, select an existing account or licensed library voice from the Fish voice list, or enter a voice ID directly. For a new clone, select **Voice Clone**, upload or select a reference recording, and use **Clone to Fish Audio**. The resulting private Fish voice is assigned to that speaker and remains in your Fish account for reuse.
+
+Each Fish voice has an **Advanced** speed control, from `0.5` to `2.0` (default `1.0`).
+
+Fish API usage may incur charges and requires API credit. Check Fish Audio's current terms, licensing, and attribution requirements before distributing generated audio.
+
 ## Example: [sample.mp3](https://github.com/user-attachments/files/25276110/sample.mp3)
 
 

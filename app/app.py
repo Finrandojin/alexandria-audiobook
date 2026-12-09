@@ -8,7 +8,7 @@ from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTa
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional, Dict
 import re
 import time
@@ -25,6 +25,7 @@ from math import ceil
 # Import ProjectManager
 from project import ProjectManager
 from default_prompts import load_default_prompts
+from fish_tts import FishTTS
 from review_prompts import load_review_prompts
 from persona_prompts import load_persona_prompts
 from hf_utils import fetch_builtin_manifest, download_builtin_adapter, is_adapter_downloaded
@@ -197,9 +198,15 @@ class LLMConfig(BaseModel):
     api_key: str
     model_name: str
 
+class FishConfig(BaseModel):
+    api_key: str = ""
+    model: str = "s2.1-pro"
+    concurrency: int = Field(default=3, ge=1, le=32)
+
 class TTSConfig(BaseModel):
-    mode: str = "local"  # "local" or "external"
+    mode: str = "local"  # "local", "external", or "fish"
     url: str = "http://127.0.0.1:7860"  # external mode only
+    fish: FishConfig = Field(default_factory=FishConfig)
     device: str = "auto"  # local mode: "auto", "cuda:0", "cpu", etc.
     language: str = "English"  # TTS language
     parallel_workers: int = 2  # concurrent TTS workers
@@ -242,6 +249,7 @@ class AppConfig(BaseModel):
 class VoiceConfigItem(BaseModel):
     type: str = "custom"
     voice: Optional[str] = "Ryan"
+    fish_speed: float = Field(default=1.0, ge=0.5, le=2.0)
     character_style: Optional[str] = ""
     default_style: Optional[str] = ""  # backward compat, prefer character_style
     seed: Optional[str] = "-1"
@@ -596,6 +604,36 @@ async def save_config(config: AppConfig):
     # Reset engine so it picks up new TTS settings on next use
     project_manager.engine = None
     return {"status": "saved"}
+
+class FishCloneRequest(BaseModel):
+    path: str
+    title: str = Field(min_length=1, max_length=100)
+    text: str = ""
+
+def _fish_client():
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            config = json.load(f)
+    except FileNotFoundError:
+        config = {}
+    return FishTTS(config.get("tts", {}).get("fish", {}))
+
+@app.get("/api/fish/voices")
+def fish_voices(scope: str = "all"):
+    try:
+        return _fish_client().list_voices(scope)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+@app.post("/api/fish/clone")
+def fish_clone(request: FishCloneRequest):
+    if not request.title.strip():
+        raise HTTPException(status_code=400, detail="A voice name is required")
+    path = request.path if os.path.isabs(request.path) else os.path.join(ROOT_DIR, request.path)
+    try:
+        return _fish_client().clone_voice(path, request.title.strip(), request.text)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 class _HTMLTextExtractor(HTMLParser):
     """Strip HTML tags from EPUB content, preserving block-level structure."""
@@ -1202,6 +1240,18 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     if process_state["audio"]["running"]:
         raise HTTPException(status_code=400, detail="Audio generation already running")
 
+    if os.path.exists(CONFIG_PATH):
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            tts_settings = json.load(f).get("tts", {})
+        if tts_settings.get("mode") == "fish":
+            engine = project_manager.get_engine()
+            if engine is None or engine.mode != "fish":
+                raise HTTPException(status_code=409, detail="Fish Audio mode is not active yet.")
+            try:
+                engine._fish_tts.status()
+            except Exception as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
+
     # Load batch_seed and batch_size from config
     batch_seed = -1
     batch_size = 4
@@ -1215,6 +1265,8 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
                 if seed_val is not None and seed_val != "":
                     batch_seed = int(seed_val)
                 batch_size = max(1, tts_cfg.get("parallel_workers", 4))
+                if tts_cfg.get("mode") == "fish":
+                    batch_size = max(1, min(32, int(tts_cfg.get("fish", {}).get("concurrency", 3))))
                 batch_group_by_type = tts_cfg.get("batch_group_by_type", False)
         except (json.JSONDecodeError, ValueError):
             pass

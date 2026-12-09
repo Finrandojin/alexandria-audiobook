@@ -1,0 +1,194 @@
+import io
+import os
+import asyncio
+import json
+import tempfile
+import unittest
+import wave
+from unittest.mock import Mock, patch
+
+import numpy as np
+import soundfile as sf
+
+from fish_tts import FishTTS
+
+
+def response(body=None, content=b"", status=200):
+    result = Mock()
+    result.ok = status < 400
+    result.status_code = status
+    result.text = "API error"
+    result.content = content
+    result.json.return_value = body
+    return result
+
+
+class FishTTSTest(unittest.TestCase):
+    def setUp(self):
+        self.client = FishTTS({"api_key": "test-key", "model": "drama-3", "language": "German"})
+
+    @patch("fish_tts.requests.post")
+    def test_synthesis_uses_voice_and_wav_pcm(self, post):
+        post.return_value = response(content=b"\0\0" * 240)
+        result = self.client.generate_one(
+            {"speaker": "Anna", "text": "Guten Tag.", "instruct": "warm"},
+            {"Anna": {"voice": "voice-id", "character_style": "calm"}})
+        args, kwargs = post.call_args
+        self.assertEqual(args[0], "https://api.fish.audio/v1/tts")
+        self.assertEqual(kwargs["headers"]["model"], "drama-3")
+        self.assertEqual(kwargs["json"], {
+            "text": "[calm, warm] Guten Tag.", "reference_id": "voice-id",
+            "format": "pcm", "sample_rate": 24000, "normalize": False, "language": "de"})
+        with wave.open(io.BytesIO(result)) as audio:
+            self.assertEqual((audio.getframerate(), audio.getnframes()), (24000, 240))
+
+    @patch("fish_tts.requests.post")
+    def test_speed_is_sent_per_speaker(self, post):
+        post.return_value = response(content=b"\0\0" * 10)
+        voices = {"Anna": {"voice": "anna-id", "fish_speed": 0.8},
+                  "Bob": {"voice": "bob-id", "fish_speed": 1.25}}
+        self.client.generate_one({"speaker": "Anna", "text": "Hello"}, voices)
+        self.client.generate_one({"speaker": "Bob", "text": "Hello"}, voices)
+        self.assertEqual(post.call_args_list[0].kwargs["json"]["prosody"], {"speed": 0.8})
+        self.assertEqual(post.call_args_list[1].kwargs["json"]["prosody"], {"speed": 1.25})
+
+    @patch("fish_tts.requests.post")
+    def test_invalid_speed_is_rejected_before_request(self, post):
+        for speed in (0.49, 2.01, "bad", float("nan")):
+            with self.subTest(speed=speed):
+                with self.assertRaisesRegex(ValueError, "between 0.5 and 2.0"):
+                    self.client.generate_one(
+                        {"speaker": "Anna", "text": "Hello"},
+                        {"Anna": {"voice": "id", "fish_speed": speed}})
+        post.assert_not_called()
+
+    @patch("fish_tts.requests.get")
+    def test_list_includes_private_then_licensed_without_duplicates(self, get):
+        own = {"_id": "one", "type": "tts", "state": "trained", "title": "Own"}
+        library = {"_id": "two", "type": "tts", "state": "trained", "title": "Library"}
+        get.side_effect = [response({"items": [own]}), response({"items": [own, library]})]
+        self.assertEqual(self.client.list_voices(), [
+            {"id": "one", "name": "Own", "source": "own"},
+            {"id": "two", "name": "Library", "source": "licensed"}])
+        self.assertEqual(get.call_args_list[0].kwargs["params"]["self"], "true")
+        self.assertEqual(get.call_args_list[1].kwargs["params"]["licensed"], "true")
+
+    @patch("fish_tts.requests.get")
+    def test_own_voices_do_not_depend_on_public_library(self, get):
+        voice = {"_id": "clone-id", "type": "tts", "state": "trained", "title": "My clone"}
+        get.return_value = response({"items": [voice]})
+        self.assertEqual(self.client.list_voices("own"), [
+            {"id": "clone-id", "name": "My clone", "source": "own"}])
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(get.call_args.kwargs["params"]["self"], "true")
+
+    @patch("fish_tts.requests.post")
+    def test_clone_uploads_private_wav_and_transcript(self, post):
+        post.return_value = response({"_id": "clone-id", "state": "trained"})
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "sample.flac")
+            sf.write(path, np.zeros(2400), 24000)
+            result = self.client.clone_voice(path, "Anna", "Guten Tag")
+        self.assertEqual(result["id"], "clone-id")
+        kwargs = post.call_args.kwargs
+        self.assertEqual(kwargs["data"]["visibility"], "private")
+        self.assertEqual(kwargs["data"]["texts"], "Guten Tag")
+        self.assertTrue(kwargs["files"]["voices"][1].startswith(b"RIFF"))
+
+    @patch("fish_tts.requests.post")
+    def test_failures_and_batch_callback(self, post):
+        post.return_value = response(status=402)
+        callbacks = []
+        results = self.client.generate_batch(
+            [{"index": 2, "speaker": "A", "text": "Hello"}],
+            {"A": {"voice": "id"}}, on_result=lambda *args: callbacks.append(args))
+        self.assertIn("402", results[2][1])
+        self.assertEqual(callbacks[0][0], 2)
+        with self.assertRaisesRegex(ValueError, "clone the recording first"):
+            self.client.generate_one({"speaker": "A", "text": "Hello"}, {"A": {"type": "clone"}})
+
+    @patch("fish_tts.requests.post")
+    def test_failed_clone_is_not_returned(self, post):
+        post.return_value = response({"_id": "id", "state": "failed"})
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "sample.wav")
+            sf.write(path, np.zeros(2400), 24000)
+            with self.assertRaisesRegex(ValueError, "could not train"):
+                self.client.clone_voice(path, "Anna")
+
+    def test_engine_batch_and_single_dispatch(self):
+        from tts import TTSEngine
+
+        engine = TTSEngine({"tts": {"mode": "fish", "fish": {"api_key": "test-key"}}})
+        audio = b"RIFF-test"
+        engine._fish_tts.generate_one = Mock(return_value=audio)
+        engine._fish_tts.generate_batch = Mock(return_value={3: (audio, None)})
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "single.wav")
+            self.assertTrue(engine.generate_voice("hello", "", "Anna", {}, path))
+            with open(path, "rb") as source:
+                self.assertEqual(source.read(), audio)
+            result = engine.generate_batch([{"index": 3}], {}, directory)
+            self.assertEqual(result["completed"], [3])
+            with open(os.path.join(directory, "temp_batch_3.wav"), "rb") as source:
+                self.assertEqual(source.read(), audio)
+
+    def test_config_and_clone_route(self):
+        import app as application
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(application, "CONFIG_PATH", os.path.join(directory, "config.json")):
+                config = asyncio.run(application.get_config())
+                config["tts"]["mode"] = "fish"
+                config["tts"]["fish"] = {"api_key": "key", "model": "drama-3", "concurrency": 2}
+                asyncio.run(application.save_config(application.AppConfig(**config)))
+                self.assertEqual(asyncio.run(application.get_config())["tts"]["fish"]["model"], "drama-3")
+                payload = application.FishCloneRequest(path="sample.wav", title="Anna")
+                with patch.object(FishTTS, "clone_voice", return_value={"id": "abc", "name": "Anna"}) as clone:
+                    result = application.fish_clone(payload)
+                    self.assertEqual(result["id"], "abc")
+                    self.assertTrue(clone.call_args.args[0].endswith("/sample.wav"))
+
+    def test_voice_speed_is_validated_and_persisted(self):
+        from pydantic import ValidationError
+        import app as application
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "voices.json")
+            with patch.object(application, "VOICE_CONFIG_PATH", path):
+                voice = application.VoiceConfigItem(voice="id", fish_speed=0.75)
+                asyncio.run(application.save_voice_config({"Anna": voice}))
+                with open(path, encoding="utf-8") as source:
+                    self.assertEqual(json.load(source)["Anna"]["fish_speed"], 0.75)
+        with self.assertRaises(ValidationError):
+            application.VoiceConfigItem(fish_speed=2.1)
+
+    @patch("fish_tts.requests.post")
+    def test_project_batch_generates_each_speaker_with_its_speed(self, post):
+        from project import ProjectManager
+
+        post.return_value = response(content=b"\0\0" * 24000)
+        with tempfile.TemporaryDirectory() as directory:
+            manager = ProjectManager(directory)
+            manager.config_path = os.path.join(directory, "config.json")
+            with open(manager.config_path, "w", encoding="utf-8") as output:
+                json.dump({"tts": {"mode": "fish", "fish": {"api_key": "test-key"}}}, output)
+            with open(manager.voice_config_path, "w", encoding="utf-8") as output:
+                json.dump({"Anna": {"voice": "a", "fish_speed": 0.8},
+                           "Bob": {"voice": "b", "fish_speed": 1.2}}, output)
+            manager.save_chunks([
+                {"speaker": "Anna", "text": "Hello", "status": "pending"},
+                {"speaker": "Bob", "text": "Goodbye", "status": "pending"},
+            ])
+            result = manager.generate_chunks_batch([0, 1], batch_size=2)
+            self.assertEqual(set(result["completed"]), {0, 1})
+            self.assertEqual(result["failed"], [])
+            payloads = {call.kwargs["json"]["reference_id"]: call.kwargs["json"]
+                        for call in post.call_args_list}
+            self.assertEqual(payloads["a"]["prosody"]["speed"], 0.8)
+            self.assertEqual(payloads["b"]["prosody"]["speed"], 1.2)
+            self.assertTrue(all(chunk["status"] == "done" for chunk in manager.load_chunks()))
+
+
+if __name__ == "__main__":
+    unittest.main()
