@@ -48,14 +48,22 @@ class FishTTS:
         for source, params in scopes.items():
             if scope != "all" and scope != source:
                 continue
-            response = self._check(requests.get(
-                f"{self.BASE_URL}/model", headers=self._headers(), params=params, timeout=30))
-            for voice in response.json().get("items", []):
-                voice_id = voice.get("_id")
-                if voice_id and voice_id not in seen and voice.get("type") == "tts" and voice.get("state") == "trained":
-                    seen.add(voice_id)
-                    voices.append({"id": voice_id, "name": voice.get("title") or voice_id,
-                                   "source": source})
+            page_number = 1
+            while True:
+                response = self._check(requests.get(
+                    f"{self.BASE_URL}/model", headers=self._headers(),
+                    params={**params, "page_number": page_number}, timeout=30))
+                body = response.json()
+                items = body.get("items", [])
+                for voice in items:
+                    voice_id = voice.get("_id")
+                    if voice_id and voice_id not in seen and voice.get("type") == "tts" and voice.get("state") == "trained":
+                        seen.add(voice_id)
+                        voices.append({"id": voice_id, "name": voice.get("title") or voice_id,
+                                       "source": source})
+                if not items or page_number * params["page_size"] >= body.get("total", len(items)):
+                    break
+                page_number += 1
         return voices
 
     def status(self):

@@ -915,13 +915,70 @@ class ProjectManager:
                         "speaker": canonical
                     })
 
-            # Call batch TTS with single seed
-            batch_results = engine.generate_batch(batch_chunks, voice_config, self.root_dir, batch_seed)
+            streamed = {}
+
+            def stream_result(index, audio, error):
+                if error:
+                    self._update_chunk_fields(index, status="error")
+                    return
+                temp_path = os.path.join(self.root_dir, f"temp_batch_{index}.wav")
+                try:
+                    current = self.load_chunks()
+                    if not (0 <= index < len(current)):
+                        raise ValueError("Index out of range after reload")
+                    with open(temp_path, "wb") as output:
+                        output.write(audio)
+                    speaker = current[index].get("speaker", "unknown")
+                    filename = f"voiceline_{index+1:04d}_{sanitize_filename(speaker)}"
+                    try:
+                        with open(temp_path, "rb") as source:
+                            segment = AudioSegment.from_file(source)
+                        if len(segment) == 0:
+                            raise ValueError("Audio has 0 duration")
+                        mp3_path = os.path.join(self.voicelines_dir, f"{filename}.mp3")
+                        with segment.export(mp3_path, format="mp3"):
+                            pass
+                        if os.path.getsize(mp3_path) < 1024:
+                            os.remove(mp3_path)
+                            raise RuntimeError("invalid mp3")
+                        audio_path = f"voicelines/{filename}.mp3"
+                    except ValueError:
+                        raise
+                    except Exception:
+                        shutil.copy(temp_path, os.path.join(self.voicelines_dir, f"{filename}.wav"))
+                        audio_path = f"voicelines/{filename}.wav"
+                    self._update_chunk_fields(index, audio_path=audio_path, status="done")
+                    streamed[index] = None
+                except Exception as exc:
+                    self._update_chunk_fields(index, status="error")
+                    streamed[index] = str(exc)
+                finally:
+                    if os.path.exists(temp_path):
+                        os.remove(temp_path)
+
+            def batch_progress(done, failed, _batch_total):
+                if progress_callback:
+                    persistence_failures = sum(error is not None for error in streamed.values())
+                    progress_callback(
+                        len(results["completed"]) + done - persistence_failures,
+                        len(results["failed"]) + failed + persistence_failures, total)
+
+            # Fish results can be persisted as each request completes.
+            batch_results = engine.generate_batch(
+                batch_chunks, voice_config, self.root_dir, batch_seed,
+                progress_callback=batch_progress if engine.mode == "fish" else None,
+                result_callback=stream_result if engine.mode == "fish" else None)
 
             # Process completed chunks - convert to MP3 and update status
             chunks = self.load_chunks()  # Reload for each batch
 
             for idx in batch_results["completed"]:
+                if idx in streamed:
+                    if streamed[idx] is None:
+                        results["completed"].append(idx)
+                    else:
+                        results["failed"].append((idx, streamed[idx]))
+                    continue
                 if not (0 <= idx < len(chunks)):
                     print(f"Chunk {idx} skipped: index out of range (chunks changed during generation?)")
                     results["failed"].append((idx, "Index out of range after reload"))
@@ -995,7 +1052,7 @@ class ProjectManager:
 
             self.save_chunks(chunks)
 
-            if progress_callback:
+            if progress_callback and engine.mode != "fish":
                 progress_callback(len(results["completed"]), len(results["failed"]), total)
 
         # Reset remaining "generating" chunks to "pending" on cancel or completion

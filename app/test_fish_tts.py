@@ -82,6 +82,19 @@ class FishTTSTest(unittest.TestCase):
         self.assertEqual(get.call_count, 1)
         self.assertEqual(get.call_args.kwargs["params"]["self"], "true")
 
+    @patch("fish_tts.requests.get")
+    def test_list_voices_fetches_all_pages(self, get):
+        first = {"_id": "first", "type": "tts", "state": "trained", "title": "First"}
+        second = {"_id": "second", "type": "tts", "state": "trained", "title": "Second"}
+        get.side_effect = [
+            response({"total": 101, "items": [first] * 100}),
+            response({"total": 101, "items": [second]}),
+        ]
+        voices = self.client.list_voices("own")
+        self.assertEqual([voice["id"] for voice in voices], ["first", "second"])
+        self.assertEqual(get.call_args_list[0].kwargs["params"]["page_number"], 1)
+        self.assertEqual(get.call_args_list[1].kwargs["params"]["page_number"], 2)
+
     @patch("fish_tts.requests.post")
     def test_clone_uploads_private_wav_and_transcript(self, post):
         post.return_value = response({"_id": "clone-id", "state": "trained"})
@@ -143,11 +156,23 @@ class FishTTSTest(unittest.TestCase):
                 config["tts"]["fish"] = {"api_key": "key", "model": "drama-3", "concurrency": 2}
                 asyncio.run(application.save_config(application.AppConfig(**config)))
                 self.assertEqual(asyncio.run(application.get_config())["tts"]["fish"]["model"], "drama-3")
-                payload = application.FishCloneRequest(path="sample.wav", title="Anna")
-                with patch.object(FishTTS, "clone_voice", return_value={"id": "abc", "name": "Anna"}) as clone:
+                payload = application.FishCloneRequest(path="samples/sample.wav")
+                with patch.object(FishTTS, "clone_voice", return_value={"id": "abc", "name": "sample.wav"}) as clone:
                     result = application.fish_clone(payload)
                     self.assertEqual(result["id"], "abc")
                     self.assertTrue(clone.call_args.args[0].endswith("/sample.wav"))
+                    self.assertEqual(clone.call_args.args[1], "sample.wav")
+
+    def test_preview_route(self):
+        import app as application
+
+        with patch.object(application, "_fish_client") as client:
+            client.return_value.generate_one.return_value = b"RIFF-audio"
+            result = application.fish_preview(application.FishPreviewRequest(voice_id="voice-id"))
+            self.assertEqual(result.body, b"RIFF-audio")
+            self.assertEqual(result.media_type, "audio/wav")
+            self.assertEqual(client.return_value.generate_one.call_args.args[1],
+                             {"preview": {"voice": "voice-id"}})
 
     def test_voice_speed_is_validated_and_persisted(self):
         from pydantic import ValidationError
@@ -188,6 +213,53 @@ class FishTTSTest(unittest.TestCase):
             self.assertEqual(payloads["a"]["prosody"]["speed"], 0.8)
             self.assertEqual(payloads["b"]["prosody"]["speed"], 1.2)
             self.assertTrue(all(chunk["status"] == "done" for chunk in manager.load_chunks()))
+
+    @patch("fish_tts.requests.post")
+    def test_project_streams_results_and_reports_progress_across_batches(self, post):
+        from project import ProjectManager
+
+        post.return_value = response(content=b"\0\0" * 24000)
+        progress = []
+        with tempfile.TemporaryDirectory() as directory:
+            manager = ProjectManager(directory)
+            manager.config_path = os.path.join(directory, "config.json")
+            with open(manager.config_path, "w", encoding="utf-8") as output:
+                json.dump({"tts": {"mode": "fish", "fish": {"api_key": "test-key"}}}, output)
+            with open(manager.voice_config_path, "w", encoding="utf-8") as output:
+                json.dump({"Anna": {"voice": "a"}}, output)
+            manager.save_chunks([
+                {"speaker": "Anna", "text": "Hello", "status": "pending"},
+                {"speaker": "Anna", "text": "Goodbye", "status": "pending"},
+            ])
+            result = manager.generate_chunks_batch(
+                [0, 1], batch_size=1, progress_callback=lambda *args: progress.append(args))
+            self.assertEqual(result["completed"], [0, 1])
+            self.assertEqual(result["failed"], [])
+            self.assertEqual(progress, [(1, 0, 2), (2, 0, 2)])
+            self.assertTrue(all(chunk["status"] == "done" for chunk in manager.load_chunks()))
+
+    @patch("fish_tts.requests.post")
+    def test_stream_persistence_failure_is_reported(self, post):
+        from project import ProjectManager
+
+        post.return_value = response(content=b"\0\0" * 24000)
+        progress = []
+        with tempfile.TemporaryDirectory() as directory:
+            manager = ProjectManager(directory)
+            manager.config_path = os.path.join(directory, "config.json")
+            with open(manager.config_path, "w", encoding="utf-8") as output:
+                json.dump({"tts": {"mode": "fish", "fish": {"api_key": "test-key"}}}, output)
+            with open(manager.voice_config_path, "w", encoding="utf-8") as output:
+                json.dump({"Anna": {"voice": "a"}}, output)
+            manager.save_chunks([{"speaker": "Anna", "text": "Hello", "status": "pending"}])
+            with patch("project.AudioSegment.from_file", side_effect=OSError("decode failed")):
+                with patch("project.shutil.copy", side_effect=OSError("disk full")):
+                    result = manager.generate_chunks_batch(
+                        [0], progress_callback=lambda *args: progress.append(args))
+            self.assertEqual(result["completed"], [])
+            self.assertEqual(result["failed"], [(0, "disk full")])
+            self.assertEqual(progress, [(0, 1, 1)])
+            self.assertEqual(manager.load_chunks()[0]["status"], "error")
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ import shutil
 import logging
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, BackgroundTasks
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict
@@ -607,8 +607,10 @@ async def save_config(config: AppConfig):
 
 class FishCloneRequest(BaseModel):
     path: str
-    title: str = Field(min_length=1, max_length=100)
     text: str = ""
+
+class FishPreviewRequest(BaseModel):
+    voice_id: str = Field(min_length=1, max_length=200)
 
 def _fish_client():
     try:
@@ -625,13 +627,24 @@ def fish_voices(scope: str = "all"):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+@app.post("/api/fish/preview")
+def fish_preview(request: FishPreviewRequest):
+    try:
+        audio = _fish_client().generate_one(
+            {"speaker": "preview", "text": "Guten Tag. Dies ist eine kurze Stimmprobe."},
+            {"preview": {"voice": request.voice_id.strip()}})
+        return Response(content=audio, media_type="audio/wav")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
 @app.post("/api/fish/clone")
 def fish_clone(request: FishCloneRequest):
-    if not request.title.strip():
-        raise HTTPException(status_code=400, detail="A voice name is required")
     path = request.path if os.path.isabs(request.path) else os.path.join(ROOT_DIR, request.path)
     try:
-        return _fish_client().clone_voice(path, request.title.strip(), request.text)
+        title = os.path.basename(path)
+        if not title:
+            raise ValueError("The reference recording must have a filename")
+        return _fish_client().clone_voice(path, title, request.text)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1256,6 +1269,7 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
     batch_seed = -1
     batch_size = 4
     batch_group_by_type = False
+    tts_cfg = {}
     if os.path.exists(CONFIG_PATH):
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -1265,14 +1279,14 @@ async def generate_batch_fast_endpoint(request: BatchGenerateRequest, background
                 if seed_val is not None and seed_val != "":
                     batch_seed = int(seed_val)
                 batch_size = max(1, tts_cfg.get("parallel_workers", 4))
-                if tts_cfg.get("mode") == "fish":
-                    batch_size = max(1, min(32, int(tts_cfg.get("fish", {}).get("concurrency", 3))))
                 batch_group_by_type = tts_cfg.get("batch_group_by_type", False)
         except (json.JSONDecodeError, ValueError):
             pass
 
     indices = request.indices
     total = len(indices)
+    if tts_cfg.get("mode") == "fish":
+        batch_size = max(1, total)
 
     def progress_callback(completed, failed, total):
         process_state["audio"]["logs"].append(

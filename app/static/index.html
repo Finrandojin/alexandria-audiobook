@@ -1604,6 +1604,7 @@
                 <select class="form-select fish-voice-picker" aria-label="Existing Fish Audio voice" onchange="selectFishVoice(this)">
                     <option value="">-- Select existing Fish voice --</option>
                 </select>
+                <button type="button" class="btn btn-outline-secondary" onclick="previewFishVoice(this)" title="Preview Fish voice" aria-label="Preview Fish voice"><i class="fas fa-play"></i></button>
                 <button type="button" class="btn btn-outline-secondary" onclick="loadFishVoices(this)" title="Refresh Fish voices" aria-label="Refresh Fish voices"><i class="fas fa-rotate"></i></button>
             </div>`;
         }
@@ -1659,7 +1660,10 @@
                                     <div class="row g-2">
                                         <div class="col-md-6">
                                             ${fishMode
-                                              ? `<input type="text" class="form-control voice-select" placeholder="Fish voice ID" value="${escapeHtml(config.voice || '')}">
+                                              ? `<div class="input-group">
+                                                     <input type="text" class="form-control voice-select" placeholder="Fish voice ID" value="${escapeHtml(config.voice || '')}">
+                                                     <button type="button" class="btn btn-outline-secondary" onclick="previewFishVoice(this)" title="Preview Fish voice" aria-label="Preview Fish voice"><i class="fas fa-play"></i></button>
+                                                 </div>
                                                  ${fishVoicePicker()}`
                                               : `<select class="form-select voice-select">
                                                     ${AVAILABLE_VOICES.map(v => `<option value="${v}" ${config.voice === v ? 'selected' : ''}>${v}</option>`).join('')}
@@ -1812,6 +1816,36 @@
             updateFishVoicePickers();
         };
 
+        window.previewFishVoice = async (button) => {
+            const card = button.closest('.voice-card');
+            const picker = card.querySelector('.fish-voice-picker');
+            const isCustom = card.querySelector('.voice-type:checked').value === 'custom';
+            const voiceId = isCustom
+                ? (card.querySelector('.voice-select') || {}).value
+                : (picker || {}).value;
+            if (!voiceId || !voiceId.trim()) {
+                showToast('Select or enter a Fish voice ID first', 'error');
+                return;
+            }
+            button.disabled = true;
+            try {
+                const response = await fetch('/api/fish/preview', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({voice_id: voiceId.trim()})
+                });
+                await API._handleError(response);
+                const audio = new Audio(URL.createObjectURL(await response.blob()));
+                audio.onended = () => URL.revokeObjectURL(audio.src);
+                audio.onerror = () => URL.revokeObjectURL(audio.src);
+                await audio.play();
+            } catch (e) {
+                showToast(e.message, 'error');
+            } finally {
+                button.disabled = false;
+            }
+        };
+
         window.loadFishVoices = async (button, silent = false) => {
             if (button) button.disabled = true;
             try {
@@ -1842,7 +1876,7 @@
             button.disabled = true;
             try {
                 const voice = await API.post('/api/fish/clone', {
-                    path, title: card.dataset.voice, text: card.querySelector('.ref-text').value
+                    path, text: card.querySelector('.ref-text').value
                 });
                 card.querySelector('.voice-select').value = voice.id;
                 window._fishVoices = [{...voice, source: 'own'}, ...(window._fishVoices || []).filter(v => v.id !== voice.id)];

@@ -946,7 +946,8 @@ class TTSEngine:
 
     # ── Batch generation ─────────────────────────────────────────
 
-    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1):
+    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1,
+                       progress_callback=None, result_callback=None):
         """Generate multiple audio files.
 
         Local mode: uses native list-based batch API for custom voices.
@@ -967,12 +968,16 @@ class TTSEngine:
             return results
 
         if self._mode == "fish":
-            generated = self._fish_tts.generate_batch(chunks, voice_config, batch_seed)
+            generated = self._fish_tts.generate_batch(
+                chunks, voice_config, batch_seed,
+                on_progress=progress_callback, on_result=result_callback)
             for chunk in chunks:
                 index = chunk["index"]
                 audio, error = generated.get(index, (None, "Missing TTS result"))
                 if error:
                     results["failed"].append((index, error))
+                elif result_callback is not None:
+                    results["completed"].append(index)
                 else:
                     try:
                         with open(os.path.join(output_dir, f"temp_batch_{index}.wav"), "wb") as output:
