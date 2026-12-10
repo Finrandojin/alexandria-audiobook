@@ -173,12 +173,11 @@
                             </div>
                             <div class="col-md-4">
                                 <label class="form-label" for="fish-model">Model</label>
-                                <select class="form-select" id="fish-model">
-                                    <option value="s2.1-pro">S2.1 Pro</option>
-                                    <option value="s2.1-pro-free">S2.1 Pro Free</option>
-                                    <option value="s2-pro">S2 Pro</option>
-                                    <option value="drama-3">Drama 3</option>
-                                </select>
+                                <div class="input-group">
+                                    <select class="form-select" id="fish-model"></select>
+                                    <button type="button" class="btn btn-outline-secondary" onclick="loadFishModels()" title="Refresh Fish models" aria-label="Refresh Fish models"><i class="fas fa-rotate"></i></button>
+                                </div>
+                                <div class="form-text" id="fish-model-status" role="status"></div>
                             </div>
                             <div class="col-md-4">
                                 <label class="form-label" for="fish-concurrency">Concurrent Requests</label>
@@ -1180,6 +1179,38 @@
 
         // --- Setup Tab ---
 
+        let fishModelsRequested = false;
+
+        function selectFishModel(model) {
+            const select = document.getElementById('fish-model');
+            if (model && !Array.from(select.options).some(option => option.value === model)) {
+                select.add(new Option(model, model));
+            }
+            select.value = model;
+        }
+
+        async function loadFishModels() {
+            fishModelsRequested = true;
+            const select = document.getElementById('fish-model');
+            const status = document.getElementById('fish-model-status');
+            status.classList.remove('text-danger');
+            status.textContent = 'Loading Fish Audio models...';
+            try {
+                const models = await API.get('/api/fish/models');
+                const selected = select.value;
+                select.replaceChildren(...models.map(model => new Option(model, model)));
+                selectFishModel(selected);
+                status.textContent = selected && !models.includes(selected)
+                    ? 'The saved model is not in the current Fish Audio model list.'
+                    : '';
+                status.classList.toggle('text-danger', !!status.textContent);
+            } catch (error) {
+                status.textContent = 'Could not load Fish Audio models. Try refreshing.';
+                status.classList.add('text-danger');
+                console.error('Failed to load Fish Audio models:', error);
+            }
+        }
+
         function toggleTTSMode() {
             const mode = document.getElementById('tts-mode').value;
             document.getElementById('tts-url-group').style.display = mode === 'external' ? '' : 'none';
@@ -1187,6 +1218,7 @@
             document.getElementById('tts-local-options').style.display = mode === 'local' ? '' : 'none';
             document.getElementById('fish-options').style.display = mode === 'fish' ? '' : 'none';
             document.getElementById('parallel-workers-group').style.display = mode === 'fish' ? 'none' : '';
+            if (mode === 'fish' && !fishModelsRequested) loadFishModels();
         }
 
         async function loadConfig() {
@@ -1202,7 +1234,7 @@
                 document.getElementById('tts-url').value = config.tts.url || 'http://127.0.0.1:7860';
                 const fishTts = config.tts.fish || {};
                 document.getElementById('fish-key').value = fishTts.api_key || '';
-                document.getElementById('fish-model').value = fishTts.model || 's2.1-pro';
+                selectFishModel(fishTts.model || 's2.1-pro');
                 document.getElementById('fish-concurrency').value = fishTts.concurrency || 3;
                 document.getElementById('tts-device').value = config.tts.device || 'auto';
                 document.getElementById('tts-language').value = config.tts.language || 'English';

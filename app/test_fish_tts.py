@@ -8,6 +8,7 @@ import wave
 from unittest.mock import Mock, patch
 
 import numpy as np
+import requests
 import soundfile as sf
 
 from fish_tts import FishTTS
@@ -26,6 +27,40 @@ def response(body=None, content=b"", status=200):
 class FishTTSTest(unittest.TestCase):
     def setUp(self):
         self.client = FishTTS({"api_key": "test-key", "model": "drama-3", "language": "German"})
+
+    @patch("fish_tts.requests.get")
+    def test_list_models_uses_tts_header_enum(self, get):
+        get.return_value = response({"paths": {"/v1/tts": {"post": {"parameters": [
+            {"in": "query", "name": "model", "schema": {"enum": ["unrelated"]}},
+            {"in": "header", "name": "model", "schema": {
+                "enum": ["s3-pro", "s3-pro-free", "s3-pro"]}},
+        ]}}}})
+        self.assertEqual(FishTTS.list_models(), ["s3-pro", "s3-pro-free"])
+        self.assertEqual(get.call_args.args[0], "https://api.fish.audio/openapi.json")
+        self.assertNotIn("headers", get.call_args.kwargs)
+
+    @patch("fish_tts.requests.get")
+    def test_list_models_rejects_invalid_schema_and_network_errors(self, get):
+        for schema in ({}, {"paths": {"/v1/tts": {"post": {"parameters": [
+                {"in": "header", "name": "model", "schema": {"enum": []}}
+        ]}}}}):
+            get.return_value = response(schema)
+            with self.subTest(schema=schema), self.assertRaisesRegex(ValueError, "model list"):
+                FishTTS.list_models()
+        get.side_effect = requests.Timeout("timed out")
+        with self.assertRaises(requests.Timeout):
+            FishTTS.list_models()
+
+    def test_models_route_reports_failure(self):
+        import app as application
+        from fastapi import HTTPException
+
+        with patch.object(FishTTS, "list_models", return_value=["s3-pro-free"]):
+            self.assertEqual(application.fish_models(), ["s3-pro-free"])
+        with patch.object(FishTTS, "list_models", side_effect=ValueError("bad schema")):
+            with self.assertRaises(HTTPException) as raised:
+                application.fish_models()
+            self.assertEqual(raised.exception.status_code, 502)
 
     @patch("fish_tts.requests.post")
     def test_synthesis_uses_voice_and_wav_pcm(self, post):

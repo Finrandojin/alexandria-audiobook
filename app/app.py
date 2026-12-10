@@ -620,6 +620,14 @@ def _fish_client():
         config = {}
     return FishTTS(config.get("tts", {}).get("fish", {}))
 
+@app.get("/api/fish/models")
+def fish_models():
+    try:
+        return FishTTS.list_models()
+    except Exception as exc:
+        logger.warning("Could not load Fish Audio models: %s", exc)
+        raise HTTPException(status_code=502, detail="Could not load the Fish Audio model list")
+
 @app.get("/api/fish/voices")
 def fish_voices(scope: str = "all"):
     try:

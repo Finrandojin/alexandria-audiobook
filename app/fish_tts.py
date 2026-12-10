@@ -19,6 +19,21 @@ LANGUAGES = {
 class FishTTS:
     BASE_URL = "https://api.fish.audio"
 
+    @classmethod
+    def list_models(cls):
+        response = cls._check(requests.get(f"{cls.BASE_URL}/openapi.json", timeout=10))
+        try:
+            parameters = response.json()["paths"]["/v1/tts"]["post"]["parameters"]
+            parameter = next(item for item in parameters
+                             if item.get("in") == "header" and item.get("name") == "model")
+            models = parameter["schema"]["enum"]
+            if not isinstance(models, list) or not models or any(
+                    not isinstance(model, str) or not model.strip() for model in models):
+                raise ValueError("Invalid model list")
+            return list(dict.fromkeys(models))
+        except (KeyError, TypeError, StopIteration, ValueError) as exc:
+            raise ValueError("Fish Audio's API schema does not contain a valid TTS model list") from exc
+
     def __init__(self, config):
         self.api_key = (config.get("api_key") or os.environ.get("FISH_API_KEY") or "").strip()
         self.model = (config.get("model") or "s2.1-pro").strip()
