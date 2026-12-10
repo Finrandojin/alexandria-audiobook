@@ -39,6 +39,12 @@ class FishTTS:
         self.model = (config.get("model") or "s2.1-pro").strip()
         self.language = LANGUAGES.get((config.get("language") or "").lower(), "")
         self.concurrency = max(1, min(int(config.get("concurrency", 3)), 32))
+        try:
+            self.speed = float(config.get("speed", 1.0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Fish Audio speed must be between 0.5 and 2.0") from exc
+        if not math.isfinite(self.speed) or not 0.5 <= self.speed <= 2.0:
+            raise ValueError("Fish Audio speed must be between 0.5 and 2.0")
 
     def _headers(self):
         if not self.api_key:
@@ -130,14 +136,8 @@ class FishTTS:
             text = f"[{instructions}] {text}"
         payload = {"text": text, "reference_id": voice_id, "format": "pcm",
                    "sample_rate": 24000, "normalize": False}
-        try:
-            speed = float(voice.get("fish_speed", 1.0))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("Fish Audio speed must be between 0.5 and 2.0") from exc
-        if not math.isfinite(speed) or not 0.5 <= speed <= 2.0:
-            raise ValueError("Fish Audio speed must be between 0.5 and 2.0")
-        if speed != 1.0:
-            payload["prosody"] = {"speed": speed}
+        if self.speed != 1.0:
+            payload["prosody"] = {"speed": self.speed}
         if self.language:
             payload["language"] = self.language
         response = self._check(requests.post(

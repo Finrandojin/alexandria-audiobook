@@ -12,7 +12,7 @@ Transform any book or novel into a fully-voiced audiobook using AI-powered scrip
 
 Select **Fish Audio** in TTS Settings, enter an API key, choose a model, and save the settings. In Voices, select an existing account or licensed library voice from the Fish voice list, or enter a voice ID directly. For a new clone, select **Voice Clone**, upload or select a reference recording, and use **Clone to Fish Audio**. The resulting private Fish voice is assigned to that speaker and remains in your Fish account for reuse.
 
-Each Fish voice has an **Advanced** speed control, from `0.5` to `2.0` (default `1.0`).
+Use **Speed of all Fish Voices** at the top of the Voices tab to set one speed (`0.5` to `2.0`, default `1.0`) for every Fish voice, including speakers assigned later.
 
 To tag and match Fish voice clones, configure an audio-capable OpenAI-compatible chat model under **Fish Voice Analysis**. Creating a clone sends up to 30 seconds of the reference recording to this model and stores perceived voice characteristics locally in `fish_voice_metadata.json` next to the app configuration. These local tags are not stored in the Fish account.
 

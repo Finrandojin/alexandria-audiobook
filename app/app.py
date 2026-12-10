@@ -26,7 +26,7 @@ from math import ceil
 from project import ProjectManager
 from default_prompts import load_default_prompts
 from fish_tts import FishTTS
-from fish_casting import analyze_audio, match_voices, read_metadata, save_metadata
+from fish_casting import analyze_audio, describe_missing_voices, match_voices, read_metadata, save_metadata
 from review_prompts import load_review_prompts
 from persona_prompts import load_persona_prompts
 from hf_utils import fetch_builtin_manifest, download_builtin_adapter, is_adapter_downloaded
@@ -209,6 +209,7 @@ class FishConfig(BaseModel):
     api_key: str = ""
     model: str = "s2.1-pro"
     concurrency: int = Field(default=3, ge=1, le=32)
+    speed: float = Field(default=1.0, ge=0.5, le=2.0)
     audio_llm: AudioLLMConfig = Field(default_factory=AudioLLMConfig)
 
 class TTSConfig(BaseModel):
@@ -257,7 +258,6 @@ class AppConfig(BaseModel):
 class VoiceConfigItem(BaseModel):
     type: str = "custom"
     voice: Optional[str] = "Ryan"
-    fish_speed: float = Field(default=1.0, ge=0.5, le=2.0)
     character_style: Optional[str] = ""
     default_style: Optional[str] = ""  # backward compat, prefer character_style
     seed: Optional[str] = "-1"
@@ -621,6 +621,9 @@ class FishCloneRequest(BaseModel):
 class FishPreviewRequest(BaseModel):
     voice_id: str = Field(min_length=1, max_length=200)
 
+class FishSpeedRequest(BaseModel):
+    speed: float = Field(ge=0.5, le=2.0)
+
 class FishMatchRequest(BaseModel):
     voices: Dict[str, VoiceConfigItem] = Field(default_factory=dict)
 
@@ -663,6 +666,17 @@ def fish_preview(request: FishPreviewRequest):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+@app.post("/api/fish/speed")
+def fish_speed(request: FishSpeedRequest):
+    try:
+        config = _fish_app_config()
+        config.setdefault("tts", {}).setdefault("fish", {})["speed"] = request.speed
+        atomic_json_write(config, CONFIG_PATH)
+        project_manager.engine = None
+        return {"speed": request.speed}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
 @app.post("/api/fish/clone")
 def fish_clone(request: FishCloneRequest):
     path = request.path if os.path.isabs(request.path) else os.path.join(ROOT_DIR, request.path)
@@ -691,6 +705,13 @@ def fish_match(request: FishMatchRequest):
         metadata = read_metadata(FISH_METADATA_PATH)
         voices = [{**voice, "traits": metadata[voice["id"]]}
                   for voice in _fish_client().list_voices("own") if voice["id"] in metadata]
+        try:
+            shortage = describe_missing_voices(script, voices, config.get("llm") or {})
+        except Exception as exc:
+            logger.warning("Could not determine missing Fish voice profiles: %s", exc)
+            shortage = None
+        if shortage:
+            raise ValueError(shortage)
         matches = match_voices(script, voices, config.get("llm", {}))
         if os.path.exists(VOICE_CONFIG_PATH):
             with open(VOICE_CONFIG_PATH, encoding="utf-8") as source:
@@ -990,6 +1011,9 @@ async def get_voices():
     # Parse voices directly from the current script (no stale cache)
     voices_list = []
     voice_contexts = {}
+    spoken_lines = {}
+    spoken_total = 0
+    character_total = 0
     if os.path.exists(SCRIPT_PATH):
         try:
             with open(SCRIPT_PATH, "r", encoding="utf-8") as f:
@@ -998,6 +1022,13 @@ async def get_voices():
                           for entry in script_data}
             voices_set.discard("")
             spoken = [entry for entry in script_data if (entry.get("text") or "").strip()]
+            spoken_total = len(spoken)
+            for entry in spoken:
+                speaker = (entry.get("speaker") or entry.get("type") or "").strip()
+                if speaker:
+                    spoken_lines[speaker] = spoken_lines.get(speaker, 0) + 1
+            character_total = sum(count for speaker, count in spoken_lines.items()
+                                  if speaker.upper() != "NARRATOR")
             for speaker in voices_set:
                 pattern = re.compile(r"(?<!\w)" + re.escape(speaker) + r"(?!\w)", re.IGNORECASE)
                 voice_contexts[speaker] = _voice_context(spoken, speaker, pattern)
@@ -1022,11 +1053,18 @@ async def get_voices():
     result = []
     for voice_name in voices_list:
         config = voice_config.get(voice_name, {})
+        line_count = spoken_lines.get(voice_name, 0)
+        is_narrator = voice_name.upper() == "NARRATOR"
         result.append({
             "name": voice_name,
             "config": config,
             "persona_pending": voice_name in missing_speakers,
             "voice_context": voice_contexts.get(voice_name),
+            "spoken_lines": line_count,
+            "spoken_total": spoken_total,
+            "character_total": character_total,
+            "spoken_share": round(line_count / character_total * 100, 1)
+                            if character_total and not is_narrator else 0.0,
         })
     return result
 

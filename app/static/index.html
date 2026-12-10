@@ -448,10 +448,23 @@
                     <span id="voice-save-status" class="text-muted small"></span>
                 </div>
                 <div class="card-body">
+                    <div id="fish-match-error" class="alert alert-danger d-none" role="alert" aria-live="assertive">
+                        <div class="d-flex align-items-start gap-2">
+                            <div class="flex-grow-1">
+                                <div class="fw-semibold mb-1">Voice matching failed</div>
+                                <div id="fish-match-error-text" style="white-space: pre-line;"></div>
+                            </div>
+                            <button type="button" class="btn-close" aria-label="Dismiss error" onclick="dismissFishMatchError()"></button>
+                        </div>
+                    </div>
                     <p>Voices are detected from the generated script. Changes are saved automatically.</p>
                     <div class="d-flex align-items-center gap-3 mb-2 flex-wrap">
                         <button class="btn btn-outline-primary" id="btn-gen-personas" onclick="generatePersonas()"><i class="fas fa-user-robot me-1"></i>Generate Personas</button>
                         <button class="btn btn-outline-primary" id="btn-match-fish" onclick="matchFishVoices()" style="display:none;"><i class="fas fa-users me-1"></i>Match with Existing Voice Clones</button>
+                        <div class="input-group input-group-sm" id="fish-speed-group" style="width: 310px; display:none;">
+                            <span class="input-group-text">Speed of all Fish Voices</span>
+                            <input type="number" class="form-control" id="fish-speed" min="0.5" max="2" step="0.05" value="1" aria-label="Speed of all Fish voices" title="Applied to all Fish voices, including voices assigned later" onchange="saveFishSpeed(this)">
+                        </div>
                         <div class="form-check form-switch m-0">
                             <input class="form-check-input" type="checkbox" id="advanced-persona-toggle" onchange="toggleAdvancedPersonaOptions()">
                             <label class="form-check-label" for="advanced-persona-toggle">Advanced</label>
@@ -461,7 +474,7 @@
                             <input class="form-control" id="persona-batch-size" type="number" min="1" max="200" value="40">
                         </div>
                         <button class="btn btn-outline-danger" id="btn-cancel-personas" onclick="cancelPersonas()" style="display:none;"><i class="fas fa-stop me-1"></i>Cancel</button>
-                        <span id="persona-status" class="text-muted small"></span>
+                        <span id="persona-status" class="text-muted small" role="status" aria-live="polite"></span>
                     </div>
                     <div id="voices-list"></div>
                 </div>
@@ -1238,6 +1251,7 @@
             document.getElementById('fish-options').style.display = mode === 'fish' ? '' : 'none';
             document.getElementById('fish-audio-llm-options').style.display = mode === 'fish' ? '' : 'none';
             document.getElementById('btn-match-fish').style.display = mode === 'fish' ? '' : 'none';
+            document.getElementById('fish-speed-group').style.display = mode === 'fish' ? '' : 'none';
             document.getElementById('parallel-workers-group').style.display = mode === 'fish' ? 'none' : '';
             if (mode === 'fish' && !fishModelsRequested) loadFishModels();
         }
@@ -1255,6 +1269,8 @@
                 document.getElementById('tts-url').value = config.tts.url || 'http://127.0.0.1:7860';
                 const fishTts = config.tts.fish || {};
                 document.getElementById('fish-key').value = fishTts.api_key || '';
+                const fishSpeed = Number(fishTts.speed);
+                document.getElementById('fish-speed').value = Number.isFinite(fishSpeed) && fishSpeed >= 0.5 && fishSpeed <= 2 ? fishSpeed : 1;
                 document.getElementById('fish-audio-llm-url').value = fishTts.audio_llm?.base_url || '';
                 document.getElementById('fish-audio-llm-key').value = fishTts.audio_llm?.api_key || '';
                 document.getElementById('fish-audio-llm-model').value = fishTts.audio_llm?.model_name || '';
@@ -1442,6 +1458,7 @@
                         api_key: document.getElementById('fish-key').value.trim(),
                         model: document.getElementById('fish-model').value,
                         concurrency: Math.max(1, Math.min(32, parseInt(document.getElementById('fish-concurrency').value) || 3)),
+                        speed: Math.max(0.5, Math.min(2, parseFloat(document.getElementById('fish-speed').value) || 1)),
                         audio_llm: {
                             base_url: document.getElementById('fish-audio-llm-url').value.trim(),
                             api_key: document.getElementById('fish-audio-llm-key').value.trim(),
@@ -1686,15 +1703,34 @@
             return `<div class="small mb-3 ps-2 border-start" style="overflow-wrap:anywhere; max-height:12rem; overflow-y:auto;">${lines}</div>`;
         }
 
+        function voiceShare(voice) {
+            if (/^narrator$/i.test(voice.name || '')) return '';
+            const total = Number(voice.character_total ?? voice.spoken_total);
+            const count = Number(voice.spoken_lines);
+            if (!Number.isFinite(total) || total <= 0) return '';
+            const lines = Number.isFinite(count) ? count : 0;
+            const share = Number.isFinite(Number(voice.spoken_share))
+                ? Number(voice.spoken_share)
+                : (lines / total) * 100;
+            const percent = share.toLocaleString(undefined, { maximumFractionDigits: 1 });
+            return `<div class="small text-muted mb-3 ps-2" style="max-width:22rem;" title="Share of non-narrator spoken passages assigned to this speaker">
+                <div class="d-flex justify-content-between align-items-center">
+                    <span><strong>${percent}%</strong> of non-narrator spoken passages</span>
+                    <span>${lines} / ${total}</span>
+                </div>
+                <div class="progress mt-1" style="height:4px;" role="progressbar" aria-label="Share of non-narrator spoken passages" aria-valuenow="${share}" aria-valuemin="0" aria-valuemax="100">
+                    <div class="progress-bar" style="width:${Math.min(100, share)}%"></div>
+                </div>
+            </div>`;
+        }
+
         function createVoiceCard(voice, index) {
             const config = voice.config || {};
             const voiceType = config.type || 'custom';
-            const storedSpeed = Number(config.fish_speed);
-            const fishSpeed = Number.isFinite(storedSpeed) && storedSpeed >= 0.5 && storedSpeed <= 2 ? storedSpeed : 1;
             const fishMode = document.getElementById('tts-mode').value === 'fish';
 
             return `
-                <div class="card voice-card mb-3" data-voice="${escapeHtml(voice.name)}" data-fish-speed="${fishSpeed}">
+                <div class="card voice-card mb-3" data-voice="${escapeHtml(voice.name)}">
                     <div class="card-body">
                         <div class="row">
                             <div class="col-md-3">
@@ -1710,6 +1746,7 @@
                             </div>
                             <div class="col-md-9">
                                 ${voiceContext(voice)}
+                                ${voiceShare(voice)}
                                 <div class="mb-2">
                                     <div class="form-check form-check-inline">
                                         <input class="form-check-input voice-type" type="radio" name="type_${index}" value="custom" ${voiceType === 'custom' ? 'checked' : ''} onchange="toggleVoiceType(this)">
@@ -1751,15 +1788,6 @@
                                             <input type="text" class="form-control character-style" placeholder="Character style (e.g. refined aristocratic tone, heavy Scottish accent)" value="${escapeHtml(config.character_style || config.default_style || '')}">
                                         </div>
                                     </div>
-                                    ${fishMode ? `<details class="mt-2">
-                                        <summary>Advanced</summary>
-                                        <div class="row g-2 mt-1">
-                                            <div class="col-sm-4 col-md-3">
-                                                <label class="form-label" for="fish-speed-${index}">Speed</label>
-                                                <input type="number" class="form-control fish-speed" id="fish-speed-${index}" min="0.5" max="2" step="0.05" value="${fishSpeed}" onchange="normalizeFishSpeed(this)">
-                                            </div>
-                                        </div>
-                                    </details>` : ''}
                                 </div>
 
                                 <!-- Built-in LoRA Options -->
@@ -1974,15 +2002,31 @@
             }
         };
 
+        function setFishMatchError(message) {
+            const box = document.getElementById('fish-match-error');
+            const text = document.getElementById('fish-match-error-text');
+            if (!message) {
+                box.classList.add('d-none');
+                text.textContent = '';
+                return;
+            }
+            text.textContent = message;
+            box.classList.remove('d-none');
+            box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+
+        window.dismissFishMatchError = () => setFishMatchError('');
+
         window.matchFishVoices = async () => {
             const button = document.getElementById('btn-match-fish');
             const list = document.getElementById('voices-list');
-            const status = document.getElementById('persona-status');
             const pendingSave = _voiceSaveTimer !== null;
+            const buttonHtml = button.innerHTML;
             let matched = false;
+            setFishMatchError('');
             button.disabled = true;
+            button.innerHTML = '<i class="fas fa-spinner fa-spin me-1" aria-hidden="true"></i>Matching...';
             list.inert = true;
-            status.textContent = 'Matching voices...';
             try {
                 clearTimeout(_voiceSaveTimer);
                 _voiceSaveTimer = null;
@@ -1992,12 +2036,12 @@
                 await loadVoices();
                 showToast(`Matched ${result.matched} voices`, 'success');
             } catch (e) {
-                showToast(e.message, 'error', 8000);
+                setFishMatchError(e.message);
             } finally {
                 if (pendingSave && !matched) debouncedSaveVoices();
                 list.inert = false;
                 button.disabled = false;
-                status.textContent = '';
+                button.innerHTML = buttonHtml;
             }
         };
 
@@ -2083,10 +2127,6 @@
                         seed: "-1"
                     };
                 }
-                const speedInput = card.querySelector('.fish-speed');
-                const speedValue = speedInput ? speedInput.value : card.dataset.fishSpeed;
-                const speed = speedValue === '' ? 1 : Number(speedValue);
-                config[name].fish_speed = Number.isFinite(speed) ? Math.max(0.5, Math.min(2, speed)) : 1;
                 // Include alias_of if set
                 if (alias) {
                     config[name].alias_of = alias;
@@ -2095,9 +2135,16 @@
             return config;
         }
 
-        window.normalizeFishSpeed = (input) => {
-            const speed = input.value === '' ? 1 : Number(input.value);
-            input.value = Number.isFinite(speed) ? Math.max(0.5, Math.min(2, speed)) : 1;
+        window.saveFishSpeed = async (input) => {
+            const rawSpeed = input.value === '' ? 1 : Number(input.value);
+            const speed = Number.isFinite(rawSpeed) ? Math.max(0.5, Math.min(2, rawSpeed)) : 1;
+            input.value = speed;
+            try {
+                await API.post('/api/fish/speed', {speed});
+                showToast(`Speed of all Fish voices set to ${speed}`, 'success');
+            } catch (e) {
+                showToast(e.message, 'error');
+            }
         };
 
         let _voiceSaveTimer = null;

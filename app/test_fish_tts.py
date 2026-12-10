@@ -78,23 +78,21 @@ class FishTTSTest(unittest.TestCase):
             self.assertEqual((audio.getframerate(), audio.getnframes()), (24000, 240))
 
     @patch("fish_tts.requests.post")
-    def test_speed_is_sent_per_speaker(self, post):
+    def test_speed_is_sent_globally(self, post):
         post.return_value = response(content=b"\0\0" * 10)
-        voices = {"Anna": {"voice": "anna-id", "fish_speed": 0.8},
-                  "Bob": {"voice": "bob-id", "fish_speed": 1.25}}
-        self.client.generate_one({"speaker": "Anna", "text": "Hello"}, voices)
-        self.client.generate_one({"speaker": "Bob", "text": "Hello"}, voices)
+        client = FishTTS({"api_key": "test-key", "model": "drama-3", "speed": 0.8})
+        voices = {"Anna": {"voice": "anna-id"}, "Bob": {"voice": "bob-id"}}
+        client.generate_one({"speaker": "Anna", "text": "Hello"}, voices)
+        client.generate_one({"speaker": "Bob", "text": "Hello"}, voices)
         self.assertEqual(post.call_args_list[0].kwargs["json"]["prosody"], {"speed": 0.8})
-        self.assertEqual(post.call_args_list[1].kwargs["json"]["prosody"], {"speed": 1.25})
+        self.assertEqual(post.call_args_list[1].kwargs["json"]["prosody"], {"speed": 0.8})
 
     @patch("fish_tts.requests.post")
     def test_invalid_speed_is_rejected_before_request(self, post):
         for speed in (0.49, 2.01, "bad", float("nan")):
             with self.subTest(speed=speed):
                 with self.assertRaisesRegex(ValueError, "between 0.5 and 2.0"):
-                    self.client.generate_one(
-                        {"speaker": "Anna", "text": "Hello"},
-                        {"Anna": {"voice": "id", "fish_speed": speed}})
+                    FishTTS({"api_key": "test-key", "model": "drama-3", "speed": speed})
         post.assert_not_called()
 
     @patch("fish_tts.requests.get")
@@ -215,22 +213,22 @@ class FishTTSTest(unittest.TestCase):
             self.assertEqual(client.return_value.generate_one.call_args.args[1],
                              {"preview": {"voice": "voice-id"}})
 
-    def test_voice_speed_is_validated_and_persisted(self):
+    def test_global_voice_speed_is_validated_and_persisted(self):
         from pydantic import ValidationError
         import app as application
 
         with tempfile.TemporaryDirectory() as directory:
-            path = os.path.join(directory, "voices.json")
-            with patch.object(application, "VOICE_CONFIG_PATH", path):
-                voice = application.VoiceConfigItem(voice="id", fish_speed=0.75)
-                asyncio.run(application.save_voice_config({"Anna": voice}))
-                with open(path, encoding="utf-8") as source:
-                    self.assertEqual(json.load(source)["Anna"]["fish_speed"], 0.75)
+            path = os.path.join(directory, "config.json")
+            with patch.object(application, "CONFIG_PATH", path):
+                config = asyncio.run(application.get_config())
+                config["tts"]["fish"] = {"speed": 0.75}
+                asyncio.run(application.save_config(application.AppConfig(**config)))
+                self.assertEqual(asyncio.run(application.get_config())["tts"]["fish"]["speed"], 0.75)
         with self.assertRaises(ValidationError):
-            application.VoiceConfigItem(fish_speed=2.1)
+            application.FishConfig(speed=2.1)
 
     @patch("fish_tts.requests.post")
-    def test_project_batch_generates_each_speaker_with_its_speed(self, post):
+    def test_project_batch_applies_global_speed(self, post):
         from project import ProjectManager
 
         post.return_value = response(content=b"\0\0" * 24000)
@@ -238,10 +236,9 @@ class FishTTSTest(unittest.TestCase):
             manager = ProjectManager(directory)
             manager.config_path = os.path.join(directory, "config.json")
             with open(manager.config_path, "w", encoding="utf-8") as output:
-                json.dump({"tts": {"mode": "fish", "fish": {"api_key": "test-key"}}}, output)
+                json.dump({"tts": {"mode": "fish", "fish": {"api_key": "test-key", "speed": 0.8}}}, output)
             with open(manager.voice_config_path, "w", encoding="utf-8") as output:
-                json.dump({"Anna": {"voice": "a", "fish_speed": 0.8},
-                           "Bob": {"voice": "b", "fish_speed": 1.2}}, output)
+                json.dump({"Anna": {"voice": "a"}, "Bob": {"voice": "b"}}, output)
             manager.save_chunks([
                 {"speaker": "Anna", "text": "Hello", "status": "pending"},
                 {"speaker": "Bob", "text": "Goodbye", "status": "pending"},
@@ -252,7 +249,7 @@ class FishTTSTest(unittest.TestCase):
             payloads = {call.kwargs["json"]["reference_id"]: call.kwargs["json"]
                         for call in post.call_args_list}
             self.assertEqual(payloads["a"]["prosody"]["speed"], 0.8)
-            self.assertEqual(payloads["b"]["prosody"]["speed"], 1.2)
+            self.assertEqual(payloads["b"]["prosody"]["speed"], 0.8)
             self.assertTrue(all(chunk["status"] == "done" for chunk in manager.load_chunks()))
 
     @patch("fish_tts.requests.post")
