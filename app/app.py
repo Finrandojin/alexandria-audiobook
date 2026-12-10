@@ -17,7 +17,7 @@ import threading
 import zipfile
 import subprocess
 import aiofiles
-from utils import atomic_json_write
+from utils import atomic_json_write, safe_extract_zip
 from html.parser import HTMLParser
 import xml.etree.ElementTree as ET
 from math import ceil
@@ -1568,8 +1568,11 @@ async def lora_upload_dataset(file: UploadFile = File(...)):
             await out_file.write(content)
 
         os.makedirs(dataset_dir, exist_ok=True)
-        with zipfile.ZipFile(tmp_path, "r") as zf:
-            zf.extractall(dataset_dir)
+        try:
+            safe_extract_zip(tmp_path, dataset_dir)
+        except ValueError as exc:
+            shutil.rmtree(dataset_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=str(exc))
 
         # Check for metadata.jsonl (may be inside a subdirectory)
         metadata_path = os.path.join(dataset_dir, "metadata.jsonl")

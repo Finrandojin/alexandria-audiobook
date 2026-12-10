@@ -1,0 +1,6 @@
+# Alexandria — unified dependency entry point (install from the repo root):
+#   pip install -r requirements.txt
+# Core pins stay in app/requirements.txt (also used by the Pinokio installer);
+# the TTS engine pin lives here so every install path resolves identically.
+-r app/requirements.txt
+qwen-tts==0.1.1

@@ -2,6 +2,24 @@ import os
 import json
 import time
 import tempfile
+import zipfile
+
+
+def safe_extract_zip(zip_path, dest_dir):
+    """Extract a user-supplied ZIP into dest_dir, rejecting path traversal.
+
+    Every member's resolved destination must stay inside dest_dir; absolute
+    paths and ``..`` escapes raise ValueError before anything is extracted
+    for that member. (zipfile.extractall without a filter happily writes
+    outside the target for crafted archives — the classic Zip Slip.)
+    """
+    dest_root = os.path.abspath(dest_dir)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            target = os.path.abspath(os.path.join(dest_root, member.filename))
+            if target != dest_root and not target.startswith(dest_root + os.sep):
+                raise ValueError(f"Unsafe ZIP entry path: {member.filename}")
+            zf.extract(member, dest_dir)
 
 
 def atomic_json_write(data, target_path, max_retries=5):

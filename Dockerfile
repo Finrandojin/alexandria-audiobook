@@ -7,10 +7,10 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends ffmpeg libsndfile1 && \
     rm -rf /var/lib/apt/lists/*
 
-# Install Python dependencies
+# Install Python dependencies (unified requirements: core pins + qwen-tts)
+COPY requirements.txt /alexandria/requirements.txt
 COPY app/requirements.txt /alexandria/app/requirements.txt
-RUN pip install --no-cache-dir -r app/requirements.txt && \
-    pip install --no-cache-dir qwen-tts==0.1.1
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code
 COPY app/ /alexandria/app/
