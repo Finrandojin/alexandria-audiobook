@@ -56,6 +56,9 @@ Transform any book or novel into a fully-voiced audiobook using AI-powered scrip
 - **Audacity Export** - One-click zip with per-speaker WAV tracks, LOF project file, and labels for automatic multi-track import into Audacity
 - **M4B Audiobook** - Chaptered M4B (AAC) with per-chunk or auto-detected chapter markers for audiobook players (Audiobookshelf, Apple Books, VLC, etc.)
 
+### Voice Cloning & Consent
+Alexandria can clone voices from reference audio you upload and train LoRA adapters on them. **Only clone or train on voices you own or have explicit permission to use.** Cloning a real person's voice without consent — for impersonation, fraud, or deceptive media — may violate laws in your jurisdiction and the terms of any platform you publish to. You are solely responsible for how generated audio is used.
+
 ## Requirements
 
 - [Pinokio](https://pinokio.computer/)
@@ -69,6 +72,8 @@ Transform any book or novel into a fully-voiced audiobook using AI-powered scrip
   - CPU mode available on all platforms but significantly slower
 - **RAM:** 16 GB recommended (8 GB minimum)
 - **Disk:** ~20 GB (8 GB venv/PyTorch, ~7 GB for model weights, working space for audio)
+
+> **Local-first security note:** the Alexandria web UI has **no built-in authentication** — anyone who can reach it can use your GPU and files. Run it on localhost or a trusted LAN only; never expose port 4200 to the public internet without your own authenticated reverse proxy in front. See [SECURITY.md](SECURITY.md).
 
 ### GPU Compatibility
 
@@ -113,7 +118,20 @@ cd alexandria-audiobook
 docker compose up --build
 ```
 
-Requires [Docker](https://docs.docker.com/get-docker/) with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html). The web UI is available at `http://localhost:4200`. TTS models download on first use and are cached in a Docker volume. User data (uploads, voice configs, trained LoRA adapters, audio output) persists via bind mounts to the project directory.
+Requires [Docker](https://docs.docker.com/get-docker/) with the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/install-guide.html). The web UI is available at `http://localhost:4200`. TTS models download on first use and are cached in a Docker volume. User data (uploads, voice configs, trained LoRA adapters, audio output) persists via bind mounts to the project directory. The UI has no built-in authentication: keep the published port on localhost/a trusted network (see the security note under Requirements).
+
+### Option D: Manual pip install (developers)
+
+```bash
+git clone https://github.com/Finrandojin/alexandria-audiobook.git
+cd alexandria-audiobook
+python -m venv env
+source env/bin/activate        # Windows: env\Scripts\activate
+pip install -r requirements.txt  # unified entry point: app pins + qwen-tts
+python app/app.py
+```
+
+> PyTorch/CUDA wheels are installed by Pinokio (`install.js`/`torch.js`) or the Docker image; a bare pip install gets you the application dependencies — install the PyTorch build matching your GPU separately (see the Wiki).
 
 ## First Launch — What to Expect
 
