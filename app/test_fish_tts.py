@@ -192,9 +192,15 @@ class FishTTSTest(unittest.TestCase):
                 asyncio.run(application.save_config(application.AppConfig(**config)))
                 self.assertEqual(asyncio.run(application.get_config())["tts"]["fish"]["model"], "drama-3")
                 payload = application.FishCloneRequest(path="samples/sample.wav")
-                with patch.object(FishTTS, "clone_voice", return_value={"id": "abc", "name": "sample.wav"}) as clone:
+                traits = {"gender": "feminine", "age": "adult", "adjectives": ["warm", "soft"]}
+                with patch.object(FishTTS, "clone_voice", return_value={"id": "abc", "name": "sample.wav"}) as clone, \
+                     patch.object(application, "analyze_audio", return_value=traits), \
+                     patch.object(application, "FISH_METADATA_PATH", os.path.join(directory, "metadata.json")):
                     result = application.fish_clone(payload)
                     self.assertEqual(result["id"], "abc")
+                    self.assertEqual(result["traits"], traits)
+                    with open(application.FISH_METADATA_PATH, encoding="utf-8") as source:
+                        self.assertEqual(json.load(source)["abc"], traits)
                     self.assertTrue(clone.call_args.args[0].endswith("/sample.wav"))
                     self.assertEqual(clone.call_args.args[1], "sample.wav")
 

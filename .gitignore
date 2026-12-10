@@ -44,6 +44,7 @@ app/error_screenshot.png
 debug_raw_response.txt
 test.txt
 tts_style_test*.json
+app/fish_voice_metadata.json
 
 # Python cache
 __pycache__/

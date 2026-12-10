@@ -26,6 +26,7 @@ from math import ceil
 from project import ProjectManager
 from default_prompts import load_default_prompts
 from fish_tts import FishTTS
+from fish_casting import analyze_audio, match_voices, read_metadata, save_metadata
 from review_prompts import load_review_prompts
 from persona_prompts import load_persona_prompts
 from hf_utils import fetch_builtin_manifest, download_builtin_adapter, is_adapter_downloaded
@@ -40,6 +41,7 @@ app = FastAPI(title="Alexandria Audiobook")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.dirname(BASE_DIR)
 CONFIG_PATH = os.environ.get("ALEXANDRIA_CONFIG_PATH") or os.path.join(BASE_DIR, "config.json")
+FISH_METADATA_PATH = os.path.join(os.path.dirname(os.path.abspath(CONFIG_PATH)), "fish_voice_metadata.json")
 VOICE_CONFIG_PATH = os.path.join(ROOT_DIR, "voice_config.json")
 SCRIPT_PATH = os.path.join(ROOT_DIR, "annotated_script.json")
 AUDIOBOOK_PATH = os.path.join(ROOT_DIR, "cloned_audiobook.mp3")
@@ -198,10 +200,16 @@ class LLMConfig(BaseModel):
     api_key: str
     model_name: str
 
+class AudioLLMConfig(BaseModel):
+    base_url: str = ""
+    api_key: str = ""
+    model_name: str = ""
+
 class FishConfig(BaseModel):
     api_key: str = ""
     model: str = "s2.1-pro"
     concurrency: int = Field(default=3, ge=1, le=32)
+    audio_llm: AudioLLMConfig = Field(default_factory=AudioLLMConfig)
 
 class TTSConfig(BaseModel):
     mode: str = "local"  # "local", "external", or "fish"
@@ -258,6 +266,7 @@ class VoiceConfigItem(BaseModel):
     adapter_id: Optional[str] = None
     adapter_path: Optional[str] = None
     description: Optional[str] = ""  # voice description (for design type)
+    alias_of: Optional[str] = None
 
 class ChunkUpdate(BaseModel):
     text: Optional[str] = None
@@ -612,13 +621,18 @@ class FishCloneRequest(BaseModel):
 class FishPreviewRequest(BaseModel):
     voice_id: str = Field(min_length=1, max_length=200)
 
-def _fish_client():
+class FishMatchRequest(BaseModel):
+    voices: Dict[str, VoiceConfigItem] = Field(default_factory=dict)
+
+def _fish_app_config():
     try:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            config = json.load(f)
+            return json.load(f)
     except FileNotFoundError:
-        config = {}
-    return FishTTS(config.get("tts", {}).get("fish", {}))
+        return {}
+
+def _fish_client():
+    return FishTTS(_fish_app_config().get("tts", {}).get("fish", {}))
 
 @app.get("/api/fish/models")
 def fish_models():
@@ -631,7 +645,11 @@ def fish_models():
 @app.get("/api/fish/voices")
 def fish_voices(scope: str = "all"):
     try:
-        return _fish_client().list_voices(scope)
+        voices = _fish_client().list_voices(scope)
+        metadata = read_metadata(FISH_METADATA_PATH)
+        for voice in voices:
+            voice["traits"] = metadata.get(voice["id"])
+        return voices
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -652,7 +670,42 @@ def fish_clone(request: FishCloneRequest):
         title = os.path.basename(path)
         if not title:
             raise ValueError("The reference recording must have a filename")
-        return _fish_client().clone_voice(path, title, request.text)
+        traits = analyze_audio(path, _fish_app_config().get("tts", {}).get("fish", {}).get("audio_llm", {}))
+        voice = _fish_client().clone_voice(path, title, request.text)
+        try:
+            save_metadata(FISH_METADATA_PATH, voice["id"], traits)
+        except Exception as exc:
+            raise ValueError(f"Fish voice {voice['id']} was created, but its characteristics could not be saved: {exc}") from exc
+        return {**voice, "traits": traits}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+@app.post("/api/fish/match")
+def fish_match(request: FishMatchRequest):
+    try:
+        config = _fish_app_config()
+        if config.get("tts", {}).get("mode") != "fish":
+            raise ValueError("Save Fish Audio as the TTS mode first")
+        with open(SCRIPT_PATH, encoding="utf-8") as source:
+            script = json.load(source)
+        metadata = read_metadata(FISH_METADATA_PATH)
+        voices = [{**voice, "traits": metadata[voice["id"]]}
+                  for voice in _fish_client().list_voices("own") if voice["id"] in metadata]
+        matches = match_voices(script, voices, config.get("llm", {}))
+        if os.path.exists(VOICE_CONFIG_PATH):
+            with open(VOICE_CONFIG_PATH, encoding="utf-8") as source:
+                voice_config = json.load(source)
+        else:
+            voice_config = {}
+        for speaker, voice_id in matches.items():
+            entry = voice_config.setdefault(speaker, {})
+            if speaker in request.voices:
+                entry.update(request.voices[speaker].model_dump(exclude_unset=True))
+            entry.update({"type": "custom", "voice": voice_id})
+            entry.pop("alias_of", None)
+            entry.pop("alias", None)
+        atomic_json_write(voice_config, VOICE_CONFIG_PATH)
+        return {"matched": len(matches)}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -889,19 +942,65 @@ async def get_status(task_name: str):
     state.pop("process", None)
     return state
 
+def _voice_context_entry(entry, preceding, name_pattern=None):
+    text = (entry.get("text") or "").strip()
+    if len(text) > 400:
+        start = len(text) - 400 if preceding else 0
+        match = name_pattern.search(text) if name_pattern else None
+        if match and not (start <= match.start() and match.end() <= start + 400):
+            start = max(0, min(match.start() - 100, len(text) - 400))
+        end = start + 400
+        text = ("..." if start else "") + text[start:end] + ("..." if end < len(text) else "")
+    return {
+        "speaker": (entry.get("speaker") or entry.get("type") or "").strip(),
+        "text": text,
+        "mention": bool(name_pattern.search(entry.get("text") or "")) if name_pattern else False,
+    }
+
+
+def _voice_context(spoken, speaker, pattern, max_gap=3):
+    """Pick a short excerpt in which the character is named and also speaks.
+
+    The excerpt covers the closest pair of a name mention and one of the
+    character's own lines. If those are farther apart than `max_gap` entries
+    (or the name is never mentioned), fall back to the first spoken line with
+    its immediate neighbours.
+    """
+    own = [index for index, entry in enumerate(spoken)
+           if (entry.get("speaker") or entry.get("type") or "").strip() == speaker]
+    if not own:
+        return None
+    mentions = [index for index, entry in enumerate(spoken)
+                if pattern.search(entry.get("text") or "")]
+    if mentions:
+        gap, _, mention, line = min(
+            (abs(mention - line), mention > line, mention, line)
+            for mention in mentions for line in own)
+        if gap <= max_gap:
+            start, end = min(mention, line), max(mention, line)
+        else:
+            start, end = max(0, line - 1), min(len(spoken) - 1, line + 1)
+    else:
+        start, end = max(0, own[0] - 1), min(len(spoken) - 1, own[0] + 1)
+    return {"entries": [_voice_context_entry(spoken[index], index > start, pattern)
+                        for index in range(start, end + 1)]}
+
 @app.get("/api/voices")
 async def get_voices():
     # Parse voices directly from the current script (no stale cache)
     voices_list = []
+    voice_contexts = {}
     if os.path.exists(SCRIPT_PATH):
         try:
             with open(SCRIPT_PATH, "r", encoding="utf-8") as f:
                 script_data = json.load(f)
-            voices_set = set()
-            for entry in script_data:
-                speaker = (entry.get("speaker") or entry.get("type") or "").strip()
-                if speaker:
-                    voices_set.add(speaker)
+            voices_set = {(entry.get("speaker") or entry.get("type") or "").strip()
+                          for entry in script_data}
+            voices_set.discard("")
+            spoken = [entry for entry in script_data if (entry.get("text") or "").strip()]
+            for speaker in voices_set:
+                pattern = re.compile(r"(?<!\w)" + re.escape(speaker) + r"(?!\w)", re.IGNORECASE)
+                voice_contexts[speaker] = _voice_context(spoken, speaker, pattern)
             voices_list = sorted(voices_set)
         except (json.JSONDecodeError, ValueError):
             pass
@@ -926,7 +1025,8 @@ async def get_voices():
         result.append({
             "name": voice_name,
             "config": config,
-            "persona_pending": voice_name in missing_speakers
+            "persona_pending": voice_name in missing_speakers,
+            "voice_context": voice_contexts.get(voice_name),
         })
     return result
 

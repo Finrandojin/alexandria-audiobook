@@ -169,7 +169,7 @@
                         <div class="row mb-3" id="fish-options" style="display:none;">
                             <div class="col-md-4">
                                 <label class="form-label" for="fish-key">Fish Audio API Key</label>
-                                <input type="password" class="form-control" id="fish-key" autocomplete="off">
+                                <input type="text" class="form-control" id="fish-key" autocomplete="off">
                             </div>
                             <div class="col-md-4">
                                 <label class="form-label" for="fish-model">Model</label>
@@ -182,6 +182,24 @@
                             <div class="col-md-4">
                                 <label class="form-label" for="fish-concurrency">Concurrent Requests</label>
                                 <input type="number" class="form-control" id="fish-concurrency" min="1" max="32" value="3">
+                            </div>
+                        </div>
+                        <div id="fish-audio-llm-options" style="display:none;">
+                            <h6>Fish Voice Analysis (Audio LLM)</h6>
+                            <div class="row mb-3">
+                                <div class="col-md-5">
+                                    <label class="form-label" for="fish-audio-llm-url">Base URL</label>
+                                    <input type="text" class="form-control" id="fish-audio-llm-url" placeholder="https://api.openai.com/v1">
+                                </div>
+                                <div class="col-md-4">
+                                    <label class="form-label" for="fish-audio-llm-key">API Key</label>
+                                    <input type="text" class="form-control" id="fish-audio-llm-key" autocomplete="off">
+                                </div>
+                                <div class="col-md-3">
+                                    <label class="form-label" for="fish-audio-llm-model">Audio Model</label>
+                                    <input type="text" class="form-control" id="fish-audio-llm-model">
+                                </div>
+                                <div class="form-text">Reference audio is sent to this OpenAI-compatible audio model for analysis.</div>
                             </div>
                         </div>
                         <div class="row mb-3" id="tts-local-options" style="display:none;">
@@ -433,6 +451,7 @@
                     <p>Voices are detected from the generated script. Changes are saved automatically.</p>
                     <div class="d-flex align-items-center gap-3 mb-2 flex-wrap">
                         <button class="btn btn-outline-primary" id="btn-gen-personas" onclick="generatePersonas()"><i class="fas fa-user-robot me-1"></i>Generate Personas</button>
+                        <button class="btn btn-outline-primary" id="btn-match-fish" onclick="matchFishVoices()" style="display:none;"><i class="fas fa-users me-1"></i>Match with Existing Voice Clones</button>
                         <div class="form-check form-switch m-0">
                             <input class="form-check-input" type="checkbox" id="advanced-persona-toggle" onchange="toggleAdvancedPersonaOptions()">
                             <label class="form-check-label" for="advanced-persona-toggle">Advanced</label>
@@ -1217,6 +1236,8 @@
             document.getElementById('tts-device-group').style.display = mode === 'local' ? '' : 'none';
             document.getElementById('tts-local-options').style.display = mode === 'local' ? '' : 'none';
             document.getElementById('fish-options').style.display = mode === 'fish' ? '' : 'none';
+            document.getElementById('fish-audio-llm-options').style.display = mode === 'fish' ? '' : 'none';
+            document.getElementById('btn-match-fish').style.display = mode === 'fish' ? '' : 'none';
             document.getElementById('parallel-workers-group').style.display = mode === 'fish' ? 'none' : '';
             if (mode === 'fish' && !fishModelsRequested) loadFishModels();
         }
@@ -1234,6 +1255,9 @@
                 document.getElementById('tts-url').value = config.tts.url || 'http://127.0.0.1:7860';
                 const fishTts = config.tts.fish || {};
                 document.getElementById('fish-key').value = fishTts.api_key || '';
+                document.getElementById('fish-audio-llm-url').value = fishTts.audio_llm?.base_url || '';
+                document.getElementById('fish-audio-llm-key').value = fishTts.audio_llm?.api_key || '';
+                document.getElementById('fish-audio-llm-model').value = fishTts.audio_llm?.model_name || '';
                 selectFishModel(fishTts.model || 's2.1-pro');
                 document.getElementById('fish-concurrency').value = fishTts.concurrency || 3;
                 document.getElementById('tts-device').value = config.tts.device || 'auto';
@@ -1417,7 +1441,12 @@
                     fish: {
                         api_key: document.getElementById('fish-key').value.trim(),
                         model: document.getElementById('fish-model').value,
-                        concurrency: Math.max(1, Math.min(32, parseInt(document.getElementById('fish-concurrency').value) || 3))
+                        concurrency: Math.max(1, Math.min(32, parseInt(document.getElementById('fish-concurrency').value) || 3)),
+                        audio_llm: {
+                            base_url: document.getElementById('fish-audio-llm-url').value.trim(),
+                            api_key: document.getElementById('fish-audio-llm-key').value.trim(),
+                            model_name: document.getElementById('fish-audio-llm-model').value.trim()
+                        }
                     },
                     device: document.getElementById('tts-device').value,
                     language: document.getElementById('tts-language').value,
@@ -1641,6 +1670,22 @@
             </div>`;
         }
 
+        function highlightCharacterName(text, name) {
+            const escaped = escapeHtml(text || '');
+            if (!name) return escaped;
+            const pattern = escapeHtml(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            return escaped.replace(new RegExp(`(?<!\\w)${pattern}(?!\\w)`, 'gi'), match => `<strong>${match}</strong>`);
+        }
+
+        function voiceContext(voice) {
+            const context = voice.voice_context;
+            if (!context || !Array.isArray(context.entries) || context.entries.length === 0) return '';
+            const lines = context.entries.map(entry =>
+                `<div>${entry.speaker ? `<strong>${escapeHtml(entry.speaker)}:</strong> ` : ''}${highlightCharacterName(entry.text, voice.name)}</div>`
+            ).join('');
+            return `<div class="small mb-3 ps-2 border-start" style="overflow-wrap:anywhere; max-height:12rem; overflow-y:auto;">${lines}</div>`;
+        }
+
         function createVoiceCard(voice, index) {
             const config = voice.config || {};
             const voiceType = config.type || 'custom';
@@ -1664,6 +1709,7 @@
                                 </select>
                             </div>
                             <div class="col-md-9">
+                                ${voiceContext(voice)}
                                 <div class="mb-2">
                                     <div class="form-check form-check-inline">
                                         <input class="form-check-input voice-type" type="radio" name="type_${index}" value="custom" ${voiceType === 'custom' ? 'checked' : ''} onchange="toggleVoiceType(this)">
@@ -1824,7 +1870,11 @@
             const voices = window._fishVoices || [];
             const group = (source, label) => {
                 const options = voices.filter(v => v.source === source)
-                    .map(v => `<option value="${escapeHtml(v.id)}">${escapeHtml(v.name)}</option>`).join('');
+                    .map(v => {
+                        const traits = v.traits;
+                        const description = traits ? ` (${[traits.gender, traits.age, ...traits.adjectives].join(', ')})` : '';
+                        return `<option value="${escapeHtml(v.id)}">${escapeHtml(v.name + description)}</option>`;
+                    }).join('');
                 return options ? `<optgroup label="${label}">${options}</optgroup>` : '';
             };
             const options = '<option value="">-- Select existing Fish voice --</option>' +
@@ -1921,6 +1971,33 @@
                 showToast(e.message, 'error');
             } finally {
                 button.disabled = false;
+            }
+        };
+
+        window.matchFishVoices = async () => {
+            const button = document.getElementById('btn-match-fish');
+            const list = document.getElementById('voices-list');
+            const status = document.getElementById('persona-status');
+            const pendingSave = _voiceSaveTimer !== null;
+            let matched = false;
+            button.disabled = true;
+            list.inert = true;
+            status.textContent = 'Matching voices...';
+            try {
+                clearTimeout(_voiceSaveTimer);
+                _voiceSaveTimer = null;
+                if (_voiceSavePromise) await _voiceSavePromise;
+                const result = await API.post('/api/fish/match', {voices: collectVoiceConfig()});
+                matched = true;
+                await loadVoices();
+                showToast(`Matched ${result.matched} voices`, 'success');
+            } catch (e) {
+                showToast(e.message, 'error', 8000);
+            } finally {
+                if (pendingSave && !matched) debouncedSaveVoices();
+                list.inert = false;
+                button.disabled = false;
+                status.textContent = '';
             }
         };
 
@@ -2024,20 +2101,25 @@
         };
 
         let _voiceSaveTimer = null;
+        let _voiceSavePromise = null;
         function debouncedSaveVoices() {
             const statusEl = document.getElementById('voice-save-status');
             statusEl.innerHTML = '<i class="fas fa-circle text-warning" style="font-size:0.5em;"></i> unsaved';
             clearTimeout(_voiceSaveTimer);
             _voiceSaveTimer = setTimeout(async () => {
+                _voiceSaveTimer = null;
                 const cards = document.querySelectorAll('.voice-card');
                 if (cards.length === 0) return;
                 try {
                     const config = collectVoiceConfig();
-                    await API.post('/api/save_voice_config', config);
+                    _voiceSavePromise = API.post('/api/save_voice_config', config);
+                    await _voiceSavePromise;
                     statusEl.innerHTML = '<i class="fas fa-check text-success me-1"></i>saved';
                     setTimeout(() => { statusEl.innerHTML = ''; }, 2000);
                 } catch (e) {
                     statusEl.innerHTML = '<i class="fas fa-times text-danger me-1"></i>save failed';
+                } finally {
+                    _voiceSavePromise = null;
                 }
             }, 800);
         }
