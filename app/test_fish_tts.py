@@ -128,6 +128,18 @@ class FishTTSTest(unittest.TestCase):
         self.assertEqual(get.call_args_list[0].kwargs["params"]["page_number"], 1)
         self.assertEqual(get.call_args_list[1].kwargs["params"]["page_number"], 2)
 
+    @patch("fish_tts.requests.get")
+    def test_list_voices_keeps_page_order_when_fetching_concurrently(self, get):
+        def fetch(*args, **kwargs):
+            page = kwargs["params"]["page_number"]
+            voice = {"_id": f"id-{page}", "type": "tts", "state": "trained", "title": f"Voice {page}"}
+            return response({"total": 250, "items": [voice]})
+
+        get.side_effect = fetch
+        voices = self.client.list_voices("own")
+        self.assertEqual([voice["id"] for voice in voices], ["id-1", "id-2", "id-3"])
+        self.assertEqual({call.kwargs["params"]["page_number"] for call in get.call_args_list}, {1, 2, 3})
+
     @patch("fish_tts.requests.post")
     def test_clone_uploads_private_wav_and_transcript(self, post):
         post.return_value = response({"_id": "clone-id", "state": "trained"})
@@ -212,6 +224,34 @@ class FishTTSTest(unittest.TestCase):
             self.assertEqual(result.media_type, "audio/wav")
             self.assertEqual(client.return_value.generate_one.call_args.args[1],
                              {"preview": {"voice": "voice-id"}})
+
+    def test_preview_line_combines_short_sentences(self):
+        import app as application
+
+        script = [
+            {"speaker": "MARTIN", "text": "Danke."},
+            {"speaker": "MARTIN", "text": "Sei still, Owen, das Mikro ist an."},
+            {"speaker": "NARRATOR", "text": "Neun Leben."},
+            {"speaker": "NARRATOR", "text": "1969"},
+            {"speaker": "NARRATOR", "text": "Im Innern war sie lebendig, außen hingegen tot. Ein dritter Satz darf nicht vorgelesen werden."},
+            {"speaker": "PUGH", "text": "Gott verfluche diesen furzenden Planeten. Ich freu mich drauf, mal wieder ein menschliches Gesicht zu sehen."},
+            {"speaker": "SILENT", "text": "Ja."},
+            {"speaker": "SILENT", "text": "Nein."},
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "script.json")
+            with open(path, "w", encoding="utf-8") as source:
+                json.dump(script, source)
+            with patch.object(application, "SCRIPT_PATH", path):
+                self.assertEqual(application._preview_line_for_speaker("Martin"),
+                                 "Danke. Sei still, Owen, das Mikro ist an.")
+                self.assertEqual(application._preview_line_for_speaker("NARRATOR"),
+                                 "Neun Leben. 1969. Im Innern war sie lebendig, außen hingegen tot.")
+                self.assertEqual(application._preview_line_for_speaker("PUGH"),
+                                 "Gott verfluche diesen furzenden Planeten. "
+                                 "Ich freu mich drauf, mal wieder ein menschliches Gesicht zu sehen.")
+                self.assertEqual(application._preview_line_for_speaker("SILENT"), "Ja. Nein.")
+                self.assertEqual(application._preview_line_for_speaker("UNKNOWN"), "")
 
     def test_global_voice_speed_is_validated_and_persisted(self):
         from pydantic import ValidationError

@@ -1679,9 +1679,9 @@
 
         const FISH_UNUSED_GROUP_LABEL = 'My Fish voices \u2014 not used in this book yet';
 
-        function fishVoicePicker() {
-            return `<div class="input-group mt-2">
-                <select class="form-select fish-voice-picker" aria-label="Existing Fish Audio voice" onchange="selectFishVoice(this)">
+        function fishVoicePicker(extraClass = 'mt-2') {
+            return `<div class="input-group ${extraClass}" style="min-width:0;">
+                <select class="form-select fish-voice-picker" style="min-width:9rem;" aria-label="Existing Fish Audio voice" onchange="selectFishVoice(this)">
                     <option value="">-- Select existing Fish voice --</option>
                 </select>
                 <button type="button" class="btn btn-outline-secondary" onclick="previewFishVoice(this)" title="Preview Fish voice" aria-label="Preview Fish voice"><i class="fas fa-play"></i></button>
@@ -1716,6 +1716,18 @@
             return `<div class="small mb-3 ps-2 border-start" style="overflow-wrap:anywhere; max-height:12rem; overflow-y:auto;">${lines}</div>`;
         }
 
+        function fishMatchedTraits(config) {
+            const traits = config && config.matched_traits;
+            if (!traits) return '';
+            const parts = [traits.gender, traits.age]
+                .concat(Array.isArray(traits.adjectives) ? traits.adjectives : [])
+                .filter(part => part && String(part).trim());
+            if (!parts.length) return '';
+            const label = parts.map(part => escapeHtml(String(part))).join(' · ');
+            return `<div class="fish-matched-traits small text-muted" style="min-width:0;" title="How the AI reads this character from the text (used for Fish voice matching)">
+                <span class="fw-semibold">AI character analysis:</span> ${label}</div>`;
+        }
+
         function voiceShare(voice) {
             if (/^narrator$/i.test(voice.name || '')) return '';
             const total = Number(voice.character_total ?? voice.spoken_total);
@@ -1743,7 +1755,7 @@
             const fishMode = document.getElementById('tts-mode').value === 'fish';
 
             return `
-                <div class="card voice-card mb-3" data-voice="${escapeHtml(voice.name)}">
+                <div class="card voice-card mb-3" data-voice="${escapeHtml(voice.name)}" data-matched-traits="${escapeHtml(JSON.stringify(config.matched_traits || null))}">
                     <div class="card-body">
                         <div class="row">
                             <div class="col-md-3">
@@ -1791,8 +1803,7 @@
                                               ? `<div class="input-group">
                                                      <input type="text" class="form-control voice-select" placeholder="Fish voice ID" value="${escapeHtml(config.voice || '')}">
                                                      <button type="button" class="btn btn-outline-secondary" onclick="previewFishVoice(this)" title="Preview Fish voice" aria-label="Preview Fish voice"><i class="fas fa-play"></i></button>
-                                                 </div>
-                                                 ${fishVoicePicker()}`
+                                                 </div>`
                                               : `<select class="form-select voice-select">
                                                     ${AVAILABLE_VOICES.map(v => `<option value="${v}" ${config.voice === v ? 'selected' : ''}>${v}</option>`).join('')}
                                                  </select>`}
@@ -1801,6 +1812,10 @@
                                             <input type="text" class="form-control character-style" placeholder="Character style (e.g. refined aristocratic tone, heavy Scottish accent)" value="${escapeHtml(config.character_style || config.default_style || '')}">
                                         </div>
                                     </div>
+                                    ${fishMode ? `<div class="d-flex align-items-center gap-2 mt-2 flex-nowrap">
+                                        ${fishVoicePicker('flex-grow-1')}
+                                        ${fishMatchedTraits(config)}
+                                    </div>` : ''}
                                 </div>
 
                                 <!-- Built-in LoRA Options -->
@@ -1963,7 +1978,7 @@
                 const response = await fetch('/api/fish/preview', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({voice_id: voiceId.trim()})
+                    body: JSON.stringify({voice_id: voiceId.trim(), speaker: card.dataset.voice || ''})
                 });
                 await API._handleError(response);
                 const audio = new Audio(URL.createObjectURL(await response.blob()));
@@ -1980,16 +1995,18 @@
         window.loadFishVoices = async (button, silent = false) => {
             if (button) button.disabled = true;
             try {
-                const [own, licensed] = await Promise.allSettled([
-                    API.get('/api/fish/voices?scope=own'),
-                    API.get('/api/fish/voices?scope=licensed')
-                ]);
-                if (own.status === 'rejected') throw own.reason;
-                const ownIds = new Set(own.value.map(v => v.id));
-                window._fishVoices = own.value.concat(
-                    licensed.status === 'fulfilled' ? licensed.value.filter(v => !ownIds.has(v.id)) : []);
+                const ownRequest = API.get('/api/fish/voices?scope=own');
+                const licensedRequest = API.get('/api/fish/voices?scope=licensed').catch(() => []);
+                const own = await ownRequest;
+                // Show personal voices right away; the licensed library is much
+                // larger and can take a few seconds to arrive.
+                window._fishVoices = own;
                 updateFishVoicePickers();
-                if (!silent) showToast(`Loaded ${own.value.length} personal Fish voices`, 'success');
+                const licensed = await licensedRequest;
+                const ownIds = new Set(own.map(v => v.id));
+                window._fishVoices = own.concat(licensed.filter(v => !ownIds.has(v.id)));
+                updateFishVoicePickers();
+                if (!silent) showToast(`Loaded ${own.length} personal Fish voices`, 'success');
             } catch (e) {
                 showToast(e.message, 'error');
             } finally {
@@ -2151,6 +2168,13 @@
                 // Include alias_of if set
                 if (alias) {
                     config[name].alias_of = alias;
+                }
+                // Preserve the AI character assessment produced by Fish voice matching
+                if (type === 'custom') {
+                    try {
+                        const matchedTraits = JSON.parse(card.dataset.matchedTraits || 'null');
+                        if (matchedTraits) config[name].matched_traits = matchedTraits;
+                    } catch (e) { /* ignore malformed traits */ }
                 }
             });
             return config;

@@ -26,7 +26,7 @@ from math import ceil
 from project import ProjectManager
 from default_prompts import load_default_prompts
 from fish_tts import FishTTS
-from fish_casting import analyze_audio, describe_missing_voices, match_voices, read_metadata, save_metadata
+from fish_casting import analyze_audio, analyze_characters, describe_missing_voices, match_voices, read_metadata, save_metadata
 from review_prompts import load_review_prompts
 from persona_prompts import load_persona_prompts
 from hf_utils import fetch_builtin_manifest, download_builtin_adapter, is_adapter_downloaded
@@ -267,6 +267,7 @@ class VoiceConfigItem(BaseModel):
     adapter_path: Optional[str] = None
     description: Optional[str] = ""  # voice description (for design type)
     alias_of: Optional[str] = None
+    matched_traits: Optional[dict] = None  # AI character read from Fish voice matching
 
 class ChunkUpdate(BaseModel):
     text: Optional[str] = None
@@ -620,6 +621,7 @@ class FishCloneRequest(BaseModel):
 
 class FishPreviewRequest(BaseModel):
     voice_id: str = Field(min_length=1, max_length=200)
+    speaker: str = Field(default="", max_length=200)
 
 class FishSpeedRequest(BaseModel):
     speed: float = Field(ge=0.5, le=2.0)
@@ -656,11 +658,61 @@ def fish_voices(scope: str = "all"):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
+def _preview_line_for_speaker(speaker):
+    """Return a preview sentence for a character from the annotated script.
+
+    Start with the first sentence and keep adding following sentences until
+    the preview has more than five words, so short interjections like "Danke."
+    don't end up as the whole sample. If the character only has short lines,
+    the combined short sentences are used as a fallback.
+    """
+    speaker = (speaker or "").strip()
+    if not speaker or not os.path.exists(SCRIPT_PATH):
+        return ""
+    try:
+        with open(SCRIPT_PATH, encoding="utf-8") as source:
+            script = json.load(source)
+    except (json.JSONDecodeError, ValueError):
+        return ""
+
+    exact_lines = []
+    fallback_lines = []
+    target = speaker.casefold()
+    for entry in script:
+        name = (entry.get("speaker") or entry.get("type") or "").strip()
+        text = (entry.get("text") or "").strip()
+        if not text:
+            continue
+        if name == speaker:
+            exact_lines.append(text)
+        elif name.casefold() == target:
+            fallback_lines.append(text)
+
+    sentences = []
+    for text in exact_lines or fallback_lines:
+        for sentence in re.split(r"(?<=[.!?…])\s+", text):
+            sentence = sentence.strip()
+            if sentence:
+                sentences.append(sentence)
+
+    preview = []
+    word_count = 0
+    for sentence in sentences:
+        if not re.search(r"[.!?…][\"'„“”«»]?$", sentence):
+            sentence += "."
+        preview.append(sentence)
+        word_count += len(sentence.split())
+        if word_count > 5:
+            break
+    return " ".join(preview)
+
 @app.post("/api/fish/preview")
 def fish_preview(request: FishPreviewRequest):
     try:
+        text = (_preview_line_for_speaker(request.speaker)
+                or "Guten Tag. Dies ist eine kurze Stimmprobe.")
         audio = _fish_client().generate_one(
-            {"speaker": "preview", "text": "Guten Tag. Dies ist eine kurze Stimmprobe."},
+            {"speaker": "preview", "text": text},
             {"preview": {"voice": request.voice_id.strip()}})
         return Response(content=audio, media_type="audio/wav")
     except Exception as exc:
@@ -705,14 +757,16 @@ def fish_match(request: FishMatchRequest):
         metadata = read_metadata(FISH_METADATA_PATH)
         voices = [{**voice, "traits": metadata[voice["id"]]}
                   for voice in _fish_client().list_voices("own") if voice["id"] in metadata]
+        llm_config = config.get("llm") or {}
+        profiles = analyze_characters(script, llm_config)
         try:
-            shortage = describe_missing_voices(script, voices, config.get("llm") or {})
+            shortage = describe_missing_voices(script, voices, llm_config, profiles=profiles)
         except Exception as exc:
             logger.warning("Could not determine missing Fish voice profiles: %s", exc)
             shortage = None
         if shortage:
             raise ValueError(shortage)
-        matches = match_voices(script, voices, config.get("llm", {}))
+        matches = match_voices(script, voices, llm_config, profiles)
         if os.path.exists(VOICE_CONFIG_PATH):
             with open(VOICE_CONFIG_PATH, encoding="utf-8") as source:
                 voice_config = json.load(source)
@@ -723,6 +777,7 @@ def fish_match(request: FishMatchRequest):
             if speaker in request.voices:
                 entry.update(request.voices[speaker].model_dump(exclude_unset=True))
             entry.update({"type": "custom", "voice": voice_id})
+            entry["matched_traits"] = profiles[speaker]
             entry.pop("alias_of", None)
             entry.pop("alias", None)
         atomic_json_write(voice_config, VOICE_CONFIG_PATH)

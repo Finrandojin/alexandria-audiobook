@@ -57,6 +57,12 @@ class FishTTS:
             raise RuntimeError(f"Fish Audio HTTP {response.status_code}: {response.text[:300]}")
         return response
 
+    def _fetch_voice_page(self, params, page_number):
+        response = self._check(requests.get(
+            f"{self.BASE_URL}/model", headers=self._headers(),
+            params={**params, "page_number": page_number}, timeout=30))
+        return response.json()
+
     def list_voices(self, scope="all"):
         voices = []
         seen = set()
@@ -69,22 +75,31 @@ class FishTTS:
         for source, params in scopes.items():
             if scope != "all" and scope != source:
                 continue
-            page_number = 1
-            while True:
-                response = self._check(requests.get(
-                    f"{self.BASE_URL}/model", headers=self._headers(),
-                    params={**params, "page_number": page_number}, timeout=30))
-                body = response.json()
-                items = body.get("items", [])
-                for voice in items:
+            first_page = self._fetch_voice_page(params, 1)
+            items = first_page.get("items", [])
+            total = first_page.get("total")
+            page_count = max(1, math.ceil(total / params["page_size"])) if isinstance(total, int) else 1
+            page_bodies = [first_page]
+            if page_count > 1:
+                # The Fish API caps page_size at 100. Fetch the remaining pages
+                # concurrently instead of waiting ~2s for each one in sequence.
+                pages = {}
+                with ThreadPoolExecutor(max_workers=min(page_count - 1, 8)) as pool:
+                    futures = {
+                        pool.submit(self._fetch_voice_page, params, page_number): page_number
+                        for page_number in range(2, page_count + 1)
+                    }
+                    for future in as_completed(futures):
+                        pages[futures[future]] = future.result()
+                page_bodies.extend(pages[page_number] for page_number in range(2, page_count + 1))
+
+            for body in page_bodies:
+                for voice in body.get("items", []):
                     voice_id = voice.get("_id")
                     if voice_id and voice_id not in seen and voice.get("type") == "tts" and voice.get("state") == "trained":
                         seen.add(voice_id)
                         voices.append({"id": voice_id, "name": voice.get("title") or voice_id,
                                        "source": source})
-                if not items or page_number * params["page_size"] >= body.get("total", len(items)):
-                    break
-                page_number += 1
         return voices
 
     def status(self):

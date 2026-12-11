@@ -145,6 +145,22 @@ def _voice_profile(profiles):
     return gender, age
 
 
+def _character_traits(value):
+    """Validate a matched character's inferred voice traits."""
+    if not isinstance(value, dict):
+        return None
+    gender = str(value.get("gender") or "unknown").strip().lower()
+    age = str(value.get("age") or "unknown").strip().lower()
+    adjectives = value.get("adjectives")
+    if (gender not in VOICE_GENDERS or age not in VOICE_AGES
+            or not isinstance(adjectives, list) or len(adjectives) != 2
+            or any(not isinstance(item, str) or not item.strip() or len(item) > 60
+                   for item in adjectives)):
+        return None
+    return {"gender": gender, "age": age,
+            "adjectives": [item.strip() for item in adjectives]}
+
+
 def _format_profile_deficits(deficits):
     grouped = {}
     for (gender, age), count in deficits.items():
@@ -160,21 +176,22 @@ def _format_profile_deficits(deficits):
     return "; ".join(parts)
 
 
-def describe_missing_voices(script, voices, config):
-    """Name the missing voice profiles by gender and age when casting is short.
+def analyze_characters(script, config):
+    """Infer each character's target voice profile from the text alone.
 
-    Returns None when enough voices exist or when no text LLM is configured.
+    The available Fish voices are deliberately excluded so the result describes
+    what the text wants, independent of how a matched voice actually sounds.
     """
     speakers = _speaker_material(script)
-    if not speakers or len(voices) >= len(speakers):
-        return None
+    if not speakers:
+        raise ValueError("No speakers found in the annotated script")
     model = (config.get("model_name") or "").strip()
     base_url = (config.get("base_url") or "").strip()
     if not model or not base_url:
-        return None
-    client = OpenAI(base_url=base_url, api_key=config.get("api_key") or "local", timeout=120)
+        raise ValueError("Configure the text LLM first")
+    client = OpenAI(base_url=base_url, api_key=config.get("api_key") or "local", timeout=300)
     compact = {
-        name: {"lines": info["lines"][:2], "context": info["context"][:1]}
+        name: {"lines": info["lines"][:8], "context": info["context"][:4]}
         for name, info in speakers.items()
     }
     profiles = _json_completion(
@@ -182,18 +199,70 @@ def describe_missing_voices(script, voices, config):
         model,
         [
             {"role": "system", "content": (
-                "You are an audiobook casting director. Infer each character's perceived voice "
-                "gender and apparent age from the script and narrator context. "
+                "You are an audiobook casting director analyzing the text only. Infer each "
+                "character's target voice: perceived gender, apparent age, and two short acoustic "
+                "adjectives describing how the character should sound, based on how the text "
+                "describes them and how they speak. Do not consider any available voices. "
                 f"Use one of {sorted(VOICE_GENDERS)} for gender and one of {sorted(VOICE_AGES)} "
                 "for age. Use unknown when uncertain. Do not explain or think step by step. "
-                "Return only the JSON object mapping each exact speaker name to "
-                "{\"gender\": ..., \"age\": ...}."
+                "Return only a JSON object mapping each exact speaker name to "
+                "{\"gender\": ..., \"age\": ..., \"adjectives\": [\"...\", \"...\"]}."
             )},
             {"role": "user", "content": json.dumps({"speakers": compact}, ensure_ascii=False)},
         ],
         JSON_MAX_TOKENS,
         reasoning_effort="low",
     )
+    if not isinstance(profiles, dict) or set(profiles) != set(speakers):
+        raise ValueError("The text LLM returned invalid speaker voice profiles")
+
+    traits = {}
+    for name in speakers:
+        validated = _character_traits(profiles.get(name))
+        if validated is None:
+            raise ValueError("The text LLM returned invalid speaker voice profiles")
+        traits[name] = validated
+    return traits
+
+
+def describe_missing_voices(script, voices, config, profiles=None):
+    """Name the missing voice profiles by gender and age when casting is short.
+
+    Pass ``profiles`` from :func:`analyze_characters` to avoid a second LLM call.
+    Returns None when enough voices exist or when no text LLM is configured.
+    """
+    speakers = _speaker_material(script)
+    if not speakers or len(voices) >= len(speakers):
+        return None
+
+    if profiles is None:
+        model = (config.get("model_name") or "").strip()
+        base_url = (config.get("base_url") or "").strip()
+        if not model or not base_url:
+            return None
+        client = OpenAI(base_url=base_url, api_key=config.get("api_key") or "local", timeout=120)
+        compact = {
+            name: {"lines": info["lines"][:2], "context": info["context"][:1]}
+            for name, info in speakers.items()
+        }
+        profiles = _json_completion(
+            client,
+            model,
+            [
+                {"role": "system", "content": (
+                    "You are an audiobook casting director. Infer each character's perceived voice "
+                    "gender and apparent age from the script and narrator context. "
+                    f"Use one of {sorted(VOICE_GENDERS)} for gender and one of {sorted(VOICE_AGES)} "
+                    "for age. Use unknown when uncertain. Do not explain or think step by step. "
+                    "Return only the JSON object mapping each exact speaker name to "
+                    "{\"gender\": ..., \"age\": ...}."
+                )},
+                {"role": "user", "content": json.dumps({"speakers": compact}, ensure_ascii=False)},
+            ],
+            JSON_MAX_TOKENS,
+            reasoning_effort="low",
+        )
+
     if not isinstance(profiles, dict) or set(profiles) != set(speakers):
         raise ValueError("The text LLM returned invalid speaker voice profiles")
     required = {}
@@ -218,7 +287,7 @@ def describe_missing_voices(script, voices, config):
     )
 
 
-def match_voices(script, voices, config):
+def match_voices(script, voices, config, character_traits=None):
     speakers = _speaker_material(script)
     if not speakers:
         raise ValueError("No speakers found in the annotated script")
@@ -226,6 +295,16 @@ def match_voices(script, voices, config):
         raise ValueError(
             f"Not enough analyzed Fish voices: {len(speakers)} speakers need "
             f"{len(speakers)} different voices, but only {len(voices)} are available.")
+    if character_traits is None:
+        character_traits = analyze_characters(script, config)
+
+    profiles = {}
+    for name in speakers:
+        traits = _character_traits(character_traits.get(name))
+        if traits is None:
+            raise ValueError("The text LLM returned invalid speaker voice profiles")
+        profiles[name] = traits
+
     model = (config.get("model_name") or "").strip()
     base_url = (config.get("base_url") or "").strip()
     if not model or not base_url:
@@ -236,20 +315,23 @@ def match_voices(script, voices, config):
         model,
         [
             {"role": "system", "content": (
-                "You are an audiobook casting director. Infer each character's perceived voice "
-                "gender, apparent age, and two acoustic adjectives from the script and narrator context. "
-                "Match all characters globally to the most suitable available voices. "
+                "You are an audiobook casting director. Each character's target voice profile was "
+                "inferred from the text and is given in \"characters\" (gender, age, adjectives). "
+                "Match every character globally to the most suitable available voice using the "
+                "voices' analyzed traits. The character profiles are fixed; do not change them. "
                 "Use each voice ID at most once. Do not invent IDs or omit characters. "
                 "Do not explain. Return only a JSON object mapping each exact speaker name to a voice ID."
             )},
             {"role": "user", "content": json.dumps(
-                {"speakers": speakers, "voices": voices}, ensure_ascii=False)},
+                {"characters": profiles, "speakers": speakers, "voices": voices},
+                ensure_ascii=False)},
         ],
         JSON_MAX_TOKENS,
     )
     voice_ids = {voice["id"] for voice in voices}
     if (not isinstance(matches, dict) or set(matches) != set(speakers)
-            or any(not isinstance(value, str) or value not in voice_ids for value in matches.values())
+            or any(not isinstance(value, str) or value not in voice_ids
+                   for value in matches.values())
             or len(set(matches.values())) != len(matches)):
         raise ValueError("The text LLM returned incomplete, duplicate, or invalid voice assignments; nothing was changed")
     return matches
