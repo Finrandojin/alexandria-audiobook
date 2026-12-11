@@ -447,7 +447,8 @@ Vocalizations are written as real pronounceable text that the TTS speaks directl
 ## Output Files
 
 **Final Audiobook:**
-- `cloned_audiobook.mp3` - Combined audiobook with natural pauses
+- `cloned_audiobook.mp3` - Combined audiobook with natural pauses (downloaded as `<Author> - <Book Title>.mp3`; partial renders append the covered chapters)
+- Author and title are detected automatically from EPUB metadata or a `Title - Author` upload filename. The M4B fields can still be used to override them.
 
 **Individual Voicelines (for DAW editing):**
 ```
@@ -477,7 +478,8 @@ audacity_export.zip
 Each WAV track is padded to the same total duration with silence where other speakers are talking. Playing all tracks simultaneously sounds identical to the merged MP3.
 
 **M4B Audiobook (chaptered):**
-- `audiobook.m4b` - AAC audiobook with embedded chapter markers
+- `<Author> - <Book Title>.m4b` - AAC audiobook with embedded chapter markers
+- When only part of the book has been rendered, the covered chapters are appended to the filename: `<Author> - <Book Title> - <Chapter 1>, <Chapter 2>.m4b`
 - Chapters auto-detected from script headings, or per-chunk when toggled
 - Compatible with Audiobookshelf, Apple Books, VLC, Haruna, and most audiobook players
 
