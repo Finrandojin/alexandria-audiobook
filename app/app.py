@@ -18,8 +18,7 @@ import zipfile
 import subprocess
 import aiofiles
 from utils import atomic_json_write
-from html.parser import HTMLParser
-import xml.etree.ElementTree as ET
+from epub_utils import chapter_metadata, extract_epub_chapters
 from math import ceil
 
 # Import ProjectManager
@@ -46,6 +45,7 @@ M4B_PATH = os.path.join(ROOT_DIR, "audiobook.m4b")
 UPLOADS_DIR = os.path.join(BASE_DIR, "uploads")
 SCRIPTS_DIR = os.path.join(ROOT_DIR, "scripts")
 CHUNKS_PATH = os.path.join(ROOT_DIR, "chunks.json")
+CHAPTERS_SUFFIX = ".chapters.json"
 DESIGNED_VOICES_DIR = os.path.join(ROOT_DIR, "designed_voices")
 CLONE_VOICES_DIR = os.path.join(ROOT_DIR, "clone_voices")
 LORA_MODELS_DIR = os.path.join(ROOT_DIR, "lora_models")
@@ -560,7 +560,7 @@ async def get_config():
                 state = json.load(sf)
             input_path = state.get("input_file_path", "")
             if input_path and os.path.exists(input_path):
-                config["current_file"] = os.path.basename(input_path)
+                config["current_file"] = state.get("original_filename") or os.path.basename(input_path)
         except (json.JSONDecodeError, ValueError):
             pass
 
@@ -597,100 +597,66 @@ async def save_config(config: AppConfig):
     project_manager.engine = None
     return {"status": "saved"}
 
-class _HTMLTextExtractor(HTMLParser):
-    """Strip HTML tags from EPUB content, preserving block-level structure."""
-    BLOCK_TAGS = frozenset({
-        'p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-        'li', 'blockquote', 'br', 'hr', 'tr', 'section', 'article',
-    })
-    SKIP_TAGS = frozenset({'style', 'script'})
-
-    def __init__(self):
-        super().__init__()
-        self.parts = []
-        self._pending_newline = False
-        self._skip_depth = 0
-
-    def handle_starttag(self, tag, attrs):
-        tag = tag.lower()
-        if tag in self.SKIP_TAGS:
-            self._skip_depth += 1
-        elif tag in self.BLOCK_TAGS:
-            self._pending_newline = True
-
-    def handle_endtag(self, tag):
-        if tag.lower() in self.SKIP_TAGS and self._skip_depth > 0:
-            self._skip_depth -= 1
-
-    def handle_data(self, data):
-        if self._skip_depth > 0:
-            return
-        if self._pending_newline and self.parts:
-            self.parts.append('\n')
-            self._pending_newline = False
-        self.parts.append(data)
-
-    def get_text(self):
-        return ''.join(self.parts)
+def _read_json(path, default=None):
+    """Read a JSON file, returning default on missing or corrupted files."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, json.JSONDecodeError, ValueError):
+        return default
 
 
-def extract_epub_text(epub_path: str) -> str:
-    """Extract plain text from an EPUB file, ordered by spine (reading order).
+def _chapter_source_from_state(state):
+    """Return the chapter sidecar path and chapter list for the loaded book."""
+    source = state.get("chapter_source") if state else None
+    if not source or not os.path.exists(source):
+        return None, []
+    data = _read_json(source, {})
+    chapters = data.get("chapters") or []
+    if not isinstance(chapters, list) or not chapters:
+        return None, []
+    for index, chapter in enumerate(chapters):
+        chapter.setdefault("index", index)
+    return source, chapters
 
-    Parses the EPUB ZIP structure directly using stdlib only:
-    META-INF/container.xml -> .opf manifest+spine -> XHTML content files.
-    """
-    with zipfile.ZipFile(epub_path, 'r') as zf:
-        # 1. Find the OPF file path from container.xml
-        container_xml = zf.read('META-INF/container.xml')
-        container = ET.fromstring(container_xml)
-        ns = {'c': 'urn:oasis:names:tc:opendocument:xmlns:container'}
-        rootfile_el = container.find('.//c:rootfile', ns)
-        if rootfile_el is None:
-            raise ValueError("Invalid EPUB: no rootfile found in container.xml")
-        opf_path = rootfile_el.get('full-path')
 
-        # 2. Parse the OPF to get manifest (id->href) and spine (reading order)
-        opf_xml = zf.read(opf_path)
-        opf = ET.fromstring(opf_xml)
-        # Detect OPF namespace (varies between EPUB 2 and 3)
-        opf_ns = opf.tag.split('}')[0] + '}' if '}' in opf.tag else ''
+def _selected_chapters_text(state, indices):
+    """Build a text file containing only the selected EPUB chapters."""
+    source, chapters = _chapter_source_from_state(state)
+    if not source:
+        raise ValueError("No EPUB chapter data found. Upload an EPUB file first.")
+    if not indices:
+        raise ValueError("Select at least one chapter.")
 
-        # Build manifest: id -> href (resolve relative to OPF directory)
-        opf_dir = opf_path.rsplit('/', 1)[0] + '/' if '/' in opf_path else ''
-        manifest = {}
-        for item in opf.findall(f'.//{opf_ns}item'):
-            item_id = item.get('id')
-            href = item.get('href')
-            media_type = item.get('media-type', '')
-            if item_id and href and 'html' in media_type:
-                manifest[item_id] = opf_dir + href
+    selected = sorted({int(index) for index in indices})
+    if any(index < 0 or index >= len(chapters) for index in selected):
+        raise ValueError("Chapter selection is out of range. Reload the chapter list and try again.")
 
-        # Get spine order
-        spine_ids = []
-        for itemref in opf.findall(f'.//{opf_ns}itemref'):
-            idref = itemref.get('idref')
-            if idref:
-                spine_ids.append(idref)
+    input_path = state.get("input_file_path") or ""
+    if len(selected) == len(chapters) and input_path and os.path.exists(input_path):
+        return input_path
 
-        # 3. Extract text from each spine item in order
-        chapters = []
-        for item_id in spine_ids:
-            href = manifest.get(item_id)
-            if href is None:
-                continue
-            try:
-                html_bytes = zf.read(href)
-            except KeyError:
-                continue
-            html_content = html_bytes.decode('utf-8', errors='replace')
-            extractor = _HTMLTextExtractor()
-            extractor.feed(html_content)
-            text = extractor.get_text().strip()
-            if text:
-                chapters.append(text)
+    text = "\n\n".join(chapters[index].get("text", "") for index in selected)
+    stem = os.path.splitext(os.path.basename(source[: -len(CHAPTERS_SUFFIX)]))[0]
+    selection_path = os.path.join(UPLOADS_DIR, f"{stem}.selected.txt")
+    with open(selection_path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    return selection_path
 
-    return '\n\n'.join(chapters)
+
+@app.get("/api/chapters")
+async def get_chapters():
+    """Return chapter names and size estimates for the loaded EPUB."""
+    state = _read_json(os.path.join(ROOT_DIR, "state.json"), {})
+    source, chapters = _chapter_source_from_state(state)
+    if not source:
+        return {"available": False, "filename": None, "chapters": []}
+    data = _read_json(source, {})
+    return {
+        "available": True,
+        "filename": data.get("filename") or os.path.basename(source),
+        "chapters": chapter_metadata(chapters),
+    }
 
 
 @app.post("/api/upload")
@@ -700,41 +666,58 @@ async def upload_file(file: UploadFile = File(...)):
         content = await file.read()
         await out_file.write(content)
 
-    # Convert EPUB to plain text
+    chapter_source = None
+    chapters = []
+    # Convert EPUB to plain text and keep chapter structure for selective generation
     if file.filename.lower().endswith('.epub'):
         try:
-            text = extract_epub_text(file_path)
+            chapters = extract_epub_chapters(file_path)
         except Exception as e:
             os.remove(file_path)
             raise HTTPException(status_code=400, detail=f"Failed to process EPUB: {e}")
-        if not text.strip():
+        if not chapters:
             os.remove(file_path)
             raise HTTPException(status_code=400, detail="No readable text content found in EPUB.")
+        text = "\n\n".join(chapter["text"] for chapter in chapters)
         txt_path = file_path.rsplit('.', 1)[0] + '.txt'
         with open(txt_path, 'w', encoding='utf-8') as f:
             f.write(text)
         file_path = txt_path
 
+        chapter_source = file_path + CHAPTERS_SUFFIX
+        atomic_json_write(
+            {
+                "filename": file.filename,
+                "source_epub": os.path.basename(txt_path.rsplit('.', 1)[0] + '.epub'),
+                "chapters": chapters,
+            },
+            chapter_source,
+        )
+
     # Save input path to state.json to be compatible with original scripts if needed
     state_path = os.path.join(ROOT_DIR, "state.json")
-    state = {}
-    if os.path.exists(state_path):
-        with open(state_path, "r", encoding="utf-8") as f:
-            try:
-                state = json.load(f)
-            except (json.JSONDecodeError, ValueError):
-                pass
-
+    state = _read_json(state_path, {}) or {}
     state["input_file_path"] = file_path
-    with open(state_path, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2, ensure_ascii=False)
+    state["original_filename"] = file.filename
+    if chapter_source:
+        state["chapter_source"] = chapter_source
+        state["chapter_filename"] = file.filename
+    else:
+        state.pop("chapter_source", None)
+        state.pop("chapter_filename", None)
+    atomic_json_write(state, state_path)
 
-    return {"filename": file.filename, "path": file_path}
+    return {
+        "filename": file.filename,
+        "path": file_path,
+        "chapters": chapter_metadata(chapters),
+    }
 
 class GenerateScriptRequest(BaseModel):
     single_speaker: bool = False
     speaker_name: str = "Narrator"
     instruct: str = "Neutral narration."
+    chapters: Optional[List[int]] = None
 
 @app.post("/api/generate_script")
 async def generate_script(background_tasks: BackgroundTasks, request: GenerateScriptRequest = GenerateScriptRequest()):
@@ -743,15 +726,21 @@ async def generate_script(background_tasks: BackgroundTasks, request: GenerateSc
     if not os.path.exists(state_path):
         raise HTTPException(status_code=400, detail="No input file selected")
 
-    with open(state_path, "r", encoding="utf-8") as f:
-        state = json.load(f)
-        input_file = state.get("input_file_path")
+    state = _read_json(state_path, {})
+    input_file = state.get("input_file_path")
 
     if not input_file:
          raise HTTPException(status_code=400, detail="No input file found in state")
 
     if process_state["script"]["running"]:
          raise HTTPException(status_code=400, detail="Script generation already running")
+
+    # When the EPUB chapter list is used, generate from the selected chapters only.
+    if request.chapters is not None:
+        try:
+            input_file = _selected_chapters_text(state, request.chapters)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     cmd = [sys.executable, "-u", "generate_script.py", input_file]
     if request.single_speaker:

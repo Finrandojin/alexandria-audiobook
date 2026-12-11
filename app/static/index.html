@@ -52,6 +52,11 @@
         .nav-link.nav-pipeline { color: rgba(125, 227, 161, 0.7); }
         .nav-link.nav-pipeline:hover { color: #7de3a1; }
         .nav-link.nav-pipeline.active { color: #fff; background-color: #198754; border-radius: 4px; }
+        /* EPUB chapter selector */
+        .chapter-table-wrap { max-height: 320px; overflow-y: auto; }
+        .chapter-table-wrap thead th { position: sticky; top: 0; z-index: 1; }
+        .chapter-table-wrap tbody tr { cursor: pointer; }
+        .chapter-title { max-width: 520px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         /* Advanced tabs - blue */
         .nav-link.nav-advanced { color: rgba(130, 177, 255, 0.7); }
         .nav-link.nav-advanced:hover { color: #82b1ff; }
@@ -336,6 +341,36 @@
                         <label class="form-label">Select Book/Novel (Text, Markdown, or EPUB)</label>
                         <input type="file" class="form-control" id="file-upload" accept=".txt,.md,.epub">
                         <div id="upload-status" class="mt-2"></div>
+                        <div id="chapter-selector" class="mt-3" style="display:none;">
+                            <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-1">
+                                <label class="form-label mb-0 fw-semibold">
+                                    <i class="fas fa-list-ol me-1"></i>Chapters to generate
+                                </label>
+                                <div class="btn-group btn-group-sm" role="group" aria-label="Chapter selection">
+                                    <button type="button" class="btn btn-outline-secondary" id="btn-chapters-all">Select all</button>
+                                    <button type="button" class="btn btn-outline-secondary" id="btn-chapters-none">Select none</button>
+                                </div>
+                            </div>
+                            <div class="form-text mb-2">
+                                Only checked chapters are sent to script and audio generation.
+                            </div>
+                            <div class="chapter-table-wrap border rounded">
+                                <table class="table table-sm table-hover align-middle mb-0">
+                                    <thead class="table-light">
+                                        <tr>
+                                            <th scope="col" class="text-center" style="width:42px;">
+                                                <input class="form-check-input" type="checkbox" id="chk-chapters-all" aria-label="Select all chapters">
+                                            </th>
+                                            <th scope="col">Chapter</th>
+                                            <th scope="col" class="text-end" style="width:130px;">Characters</th>
+                                            <th scope="col" class="text-end" style="width:130px;">Time</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="chapter-rows"></tbody>
+                                </table>
+                            </div>
+                            <div id="chapter-summary" class="small text-muted mt-1" role="status" aria-live="polite"></div>
+                        </div>
                     </div>
 
                     <div class="mb-3">
@@ -1401,6 +1436,145 @@
         });
 
         // --- Script Tab ---
+        let currentChapters = [];
+
+        function formatChapterDuration(seconds) {
+            const total = Math.max(0, Math.round(Number(seconds) || 0));
+            const hours = Math.floor(total / 3600);
+            const minutes = Math.floor((total % 3600) / 60);
+            const secs = total % 60;
+            if (hours) return `${hours}h ${minutes}m`;
+            if (minutes) return `${minutes}m ${secs}s`;
+            return `${secs}s`;
+        }
+
+        function formatCharacterCount(value) {
+            return Math.max(0, Number(value) || 0).toLocaleString();
+        }
+
+        function clearChapterSelector() {
+            currentChapters = [];
+            const selector = document.getElementById('chapter-selector');
+            if (selector) selector.style.display = 'none';
+            const rows = document.getElementById('chapter-rows');
+            if (rows) rows.replaceChildren();
+        }
+
+        function renderChapterSelector(chapters) {
+            const selector = document.getElementById('chapter-selector');
+            const rows = document.getElementById('chapter-rows');
+            if (!selector || !rows) return;
+
+            currentChapters = Array.isArray(chapters) ? chapters : [];
+            if (!currentChapters.length) {
+                clearChapterSelector();
+                return;
+            }
+
+            rows.innerHTML = currentChapters.map((chapter, index) => {
+                const chapterIndex = Number.isInteger(chapter.index) ? chapter.index : index;
+                const title = chapter.title || `Chapter ${chapterIndex + 1}`;
+                const characters = chapter.characters || 0;
+                const estimate = chapter.estimated_duration || formatChapterDuration(chapter.estimated_seconds);
+                return `
+                    <tr data-chapter-index="${chapterIndex}">
+                        <td class="text-center">
+                            <input class="form-check-input chapter-check" type="checkbox"
+                                   id="chapter-check-${chapterIndex}" data-index="${chapterIndex}" checked
+                                   aria-label="Generate ${escapeHtml(title)}">
+                        </td>
+                        <td class="chapter-title" title="${escapeHtml(title)}">
+                            <label class="mb-0 w-100" for="chapter-check-${chapterIndex}">
+                                <span class="text-muted me-1">${index + 1}.</span>${escapeHtml(title)}
+                            </label>
+                        </td>
+                        <td class="text-end">${formatCharacterCount(characters)}</td>
+                        <td class="text-end text-nowrap">~${escapeHtml(estimate)}</td>
+                    </tr>`;
+            }).join('');
+
+            selector.style.display = '';
+            updateChapterSummary();
+        }
+
+        function getSelectedChapterIndices() {
+            return Array.from(document.querySelectorAll('.chapter-check'))
+                .filter(input => input.checked)
+                .map(input => parseInt(input.dataset.index, 10))
+                .filter(index => Number.isInteger(index));
+        }
+
+        function setAllChapters(checked) {
+            document.querySelectorAll('.chapter-check').forEach(input => {
+                input.checked = checked;
+            });
+            updateChapterSummary();
+        }
+
+        function updateChapterSummary() {
+            const summary = document.getElementById('chapter-summary');
+            const selectAll = document.getElementById('chk-chapters-all');
+            if (!currentChapters.length) {
+                if (summary) summary.textContent = '';
+                if (selectAll) {
+                    selectAll.checked = false;
+                    selectAll.indeterminate = false;
+                }
+                return;
+            }
+
+            const selected = getSelectedChapterIndices();
+            const selectedSet = new Set(selected);
+            const characters = currentChapters.reduce((total, chapter, index) => {
+                const chapterIndex = Number.isInteger(chapter.index) ? chapter.index : index;
+                return selectedSet.has(chapterIndex) ? total + (Number(chapter.characters) || 0) : total;
+            }, 0);
+            const seconds = currentChapters.reduce((total, chapter, index) => {
+                const chapterIndex = Number.isInteger(chapter.index) ? chapter.index : index;
+                return selectedSet.has(chapterIndex) ? total + (Number(chapter.estimated_seconds) || 0) : total;
+            }, 0);
+
+            if (summary) {
+                summary.textContent = `${selected.length} of ${currentChapters.length} chapters selected` +
+                    ` · ${formatCharacterCount(characters)} characters · ~${formatChapterDuration(seconds)}`;
+            }
+            if (selectAll) {
+                selectAll.checked = selected.length === currentChapters.length;
+                selectAll.indeterminate = selected.length > 0 && selected.length < currentChapters.length;
+            }
+        }
+
+        async function loadChapters() {
+            try {
+                const data = await API.get('/api/chapters');
+                if (data.available && Array.isArray(data.chapters) && data.chapters.length) {
+                    renderChapterSelector(data.chapters);
+                } else {
+                    clearChapterSelector();
+                }
+            } catch (e) {
+                console.warn('Could not load EPUB chapters:', e);
+                clearChapterSelector();
+            }
+        }
+
+        document.getElementById('btn-chapters-all').addEventListener('click', () => setAllChapters(true));
+        document.getElementById('btn-chapters-none').addEventListener('click', () => setAllChapters(false));
+        document.getElementById('chk-chapters-all').addEventListener('change', (event) => setAllChapters(event.target.checked));
+        document.getElementById('chapter-rows').addEventListener('change', (event) => {
+            if (event.target.classList.contains('chapter-check')) updateChapterSummary();
+        });
+        document.getElementById('chapter-rows').addEventListener('click', (event) => {
+            if (event.target.closest('input, label, a, button')) return;
+            const row = event.target.closest('tr[data-chapter-index]');
+            if (!row) return;
+            const checkbox = row.querySelector('.chapter-check');
+            if (checkbox) {
+                checkbox.checked = !checkbox.checked;
+                updateChapterSummary();
+            }
+        });
+
         document.getElementById('file-upload').addEventListener('change', async () => {
             const fileInput = document.getElementById('file-upload');
             const statusEl = document.getElementById('upload-status');
@@ -1409,9 +1583,17 @@
             statusEl.innerHTML = '<span class="text-info"><i class="fas fa-spinner fa-spin me-1"></i>Loading file...</span>';
             try {
                 const res = await API.upload(fileInput.files[0]);
-                statusEl.innerHTML = `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(res.filename)}</span>`;
+                const chapterCount = Array.isArray(res.chapters) ? res.chapters.length : 0;
+                const suffix = chapterCount ? ` <span class="text-muted">(${chapterCount} chapter${chapterCount === 1 ? '' : 's'})</span>` : '';
+                statusEl.innerHTML = `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(res.filename)}${suffix}</span>`;
+                if (chapterCount) {
+                    renderChapterSelector(res.chapters);
+                } else {
+                    clearChapterSelector();
+                }
             } catch (e) {
                 statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>Failed to load file: ${escapeHtml(e.message)}</span>`;
+                clearChapterSelector();
             }
         });
 
@@ -1440,6 +1622,15 @@
             if (singleSpeaker) {
                 body.speaker_name = document.getElementById('single-speaker-name').value.trim() || 'Narrator';
                 body.instruct = document.getElementById('single-speaker-instruct').value.trim() || 'Neutral narration.';
+            }
+
+            if (currentChapters.length) {
+                const selectedChapters = getSelectedChapterIndices();
+                if (!selectedChapters.length) {
+                    statusEl.innerHTML = '<span class="text-danger"><i class="fas fa-exclamation-triangle me-1"></i>Select at least one chapter to generate.</span>';
+                    return;
+                }
+                body.chapters = selectedChapters;
             }
 
             try {
@@ -3940,6 +4131,7 @@
 
         // Init
         loadConfig();
+        loadChapters();
         loadVoices();
         loadSavedScripts();
         loadDesignedVoices();
