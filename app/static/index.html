@@ -360,22 +360,32 @@
 
                     <div class="d-grid gap-2">
                         <button class="btn btn-success btn-lg" id="btn-gen-script">
-                            <i class="fas fa-magic me-2"></i>Generate Annotated Script
+                            <span class="spinner-border spinner-border-sm me-2" id="spin-gen-script" role="status" aria-hidden="true" style="display:none;"></span>
+                            <i class="fas fa-magic me-2" id="icon-gen-script"></i>Generate Annotated Script
                         </button>
                         <small class="text-muted" id="btn-gen-script-hint">Sends the book to your LLM to split it into annotated chunks with speaker labels and voice directions.</small>
                         <button class="btn btn-outline-secondary btn-lg" id="btn-review-script">
-                            <i class="fas fa-check-double me-2"></i>Review Script (Optional)
+                            <span class="spinner-border spinner-border-sm me-2" id="spin-review-script" role="status" aria-hidden="true" style="display:none;"></span>
+                            <i class="fas fa-check-double me-2" id="icon-review-script"></i>Review Script (Optional)
                         </button>
                         <small class="text-muted">Runs a second LLM pass to fix speaker misattributions or formatting issues. Only needed if the generated script has problems.</small>
                         <div class="input-group mt-1">
                             <span class="input-group-text">Context Window</span>
                             <input type="number" class="form-control" id="review-context-window" value="4" min="1" max="12">
                             <button class="btn btn-outline-primary" id="btn-review-script-contextual" type="button">
-                                <i class="fas fa-crosshairs me-2"></i>Contextual Review (+/- N)
+                                <span class="spinner-border spinner-border-sm me-2" id="spin-review-contextual" role="status" aria-hidden="true" style="display:none;"></span>
+                                <i class="fas fa-crosshairs me-2" id="icon-review-contextual"></i>Contextual Review (+/- N)
                             </button>
                         </div>
                         <small class="text-muted" id="review-context-estimate">Contextual review runs in batched LLM calls and will show an estimate after you start it.</small>
                         <small class="text-muted">Reviews each dialog with N entries before and after to fix missed segmentation and wrong speaker labels in difficult author styles.</small>
+                        <button class="btn btn-outline-secondary btn-lg" id="btn-review-all" type="button">
+                            <span class="spinner-border spinner-border-sm me-2" id="spin-review-all" role="status" aria-hidden="true" style="display:none;"></span>
+                            <i class="fas fa-layer-group me-2" id="icon-review-all"></i>Do All Three (Generate → Review → Contextual Review)
+                        </button>
+                        <button class="btn btn-outline-danger btn-lg" id="btn-stop-script-actions" type="button" style="display:none;">
+                            <i class="fas fa-stop me-2"></i>Stop
+                        </button>
                     </div>
                 </div>
             </div>
@@ -1423,16 +1433,76 @@
                 : 'Sends the book to your LLM to split it into annotated chunks with speaker labels and voice directions.';
         });
 
-        document.getElementById('btn-gen-script').addEventListener('click', async () => {
+        // --- Script generation & review actions (spinner + stop) ---
+        const SCRIPT_ACTION_UI = {
+            generate: { button: 'btn-gen-script', spinner: 'spin-gen-script', icon: 'icon-gen-script' },
+            review: { button: 'btn-review-script', spinner: 'spin-review-script', icon: 'icon-review-script' },
+            contextual: { button: 'btn-review-script-contextual', spinner: 'spin-review-contextual', icon: 'icon-review-contextual' },
+            all: { button: 'btn-review-all', spinner: 'spin-review-all', icon: 'icon-review-all' }
+        };
+        const scriptActionState = { mode: null, step: null, cancelled: false };
+
+        function setScriptActionUI(mode, step) {
+            scriptActionState.mode = mode || null;
+            scriptActionState.step = step || mode || null;
+            const busy = !!mode;
+            Object.values(SCRIPT_ACTION_UI).forEach((ui) => {
+                const btn = document.getElementById(ui.button);
+                if (btn) btn.disabled = busy;
+            });
+            Object.entries(SCRIPT_ACTION_UI).forEach(([name, ui]) => {
+                const spinner = document.getElementById(ui.spinner);
+                const icon = document.getElementById(ui.icon);
+                const spinning = busy && (name === mode || (mode === 'all' && name === scriptActionState.step));
+                if (spinner) spinner.style.display = spinning ? '' : 'none';
+                if (icon) icon.style.display = spinning ? 'none' : '';
+            });
+            const stopBtn = document.getElementById('btn-stop-script-actions');
+            if (stopBtn) {
+                stopBtn.style.display = busy ? '' : 'none';
+                stopBtn.disabled = false;
+            }
+        }
+
+        async function getScriptRunId(taskName) {
+            const status = await API.get(`/api/status/${taskName}`);
+            return status.run_id || 0;
+        }
+
+        async function waitForScriptTask(taskName, previousRunId) {
+            let started = false;
+            const deadline = Date.now() + 30000;
+            while (true) {
+                if (scriptActionState.cancelled) {
+                    return { ok: false, cancelled: true, last: 'Stopped by user.' };
+                }
+                const status = await API.get(`/api/status/${taskName}`);
+                if (!started && (status.run_id || 0) !== previousRunId) {
+                    started = true;
+                }
+                if (started && !status.running) {
+                    const logs = status.logs || [];
+                    return {
+                        ok: logs.some((l) => l.includes('completed successfully')),
+                        cancelled: logs.some((l) => l.includes('cancelled')),
+                        last: logs[logs.length - 1] || ''
+                    };
+                }
+                if (!started && Date.now() > deadline) {
+                    throw new Error('Task did not start in time.');
+                }
+                await new Promise((resolve) => setTimeout(resolve, 750));
+            }
+        }
+
+        async function startScriptGenerate() {
             const fileInput = document.getElementById('file-upload');
             const statusEl = document.getElementById('upload-status');
-
-            // Check if a file has been loaded (status shows success) or if one was previously uploaded
             const hasLoadedFile = statusEl.innerHTML.includes('text-success');
 
             if (!hasLoadedFile && fileInput.files.length === 0) {
                 statusEl.innerHTML = '<span class="text-danger"><i class="fas fa-exclamation-triangle me-1"></i>Please select a text file first using the file picker above.</span>';
-                return;
+                throw new Error('No file selected.');
             }
 
             const singleSpeaker = document.getElementById('single-speaker-toggle').checked;
@@ -1441,45 +1511,84 @@
                 body.speaker_name = document.getElementById('single-speaker-name').value.trim() || 'Narrator';
                 body.instruct = document.getElementById('single-speaker-instruct').value.trim() || 'Neutral narration.';
             }
+            await API.post('/api/generate_script', body);
+        }
 
+        async function startScriptReview() {
+            await API.post('/api/review_script', {});
+        }
+
+        async function startScriptContextualReview() {
+            const rawWindow = parseInt(document.getElementById('review-context-window').value, 10);
+            const windowSize = Number.isFinite(rawWindow) ? Math.max(1, Math.min(rawWindow, 12)) : 4;
+            const result = await API.post('/api/review_script_contextual', { window_size: windowSize });
+            const estimateEl = document.getElementById('review-context-estimate');
+            if (estimateEl) {
+                estimateEl.innerText = result.estimated_calls
+                    ? `Estimated LLM calls: ~${result.estimated_calls} for ${result.total_entries} entries with batches of ${result.batch_size}.`
+                    : 'Contextual review started.';
+            }
+        }
+
+        const SCRIPT_ACTION_STEPS = [
+            { mode: 'generate', task: 'script', label: 'Script generation', start: startScriptGenerate },
+            { mode: 'review', task: 'review', label: 'Script review', start: startScriptReview },
+            { mode: 'contextual', task: 'review', label: 'Contextual review', start: startScriptContextualReview }
+        ];
+
+        async function runScriptActions(mode) {
+            if (scriptActionState.mode) return;
+            scriptActionState.cancelled = false;
+            const steps = mode === 'all'
+                ? SCRIPT_ACTION_STEPS
+                : SCRIPT_ACTION_STEPS.filter((step) => step.mode === mode);
+            let completed = 0;
             try {
-                await API.post('/api/generate_script', body);
-                pollLogs('script', 'script-logs');
-            } catch (e) {
-                const detail = e.message || 'Unknown error';
-                if (detail.includes('No input file')) {
-                    statusEl.innerHTML = '<span class="text-danger"><i class="fas fa-exclamation-triangle me-1"></i>No file loaded. Please select a text file first.</span>';
-                } else {
-                    statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>${escapeHtml(detail)}</span>`;
+                for (const step of steps) {
+                    if (scriptActionState.cancelled) break;
+                    setScriptActionUI(mode, step.mode);
+                    const previousRunId = await getScriptRunId(step.task);
+                    await step.start();
+                    pollLogs(step.task, 'script-logs');
+                    const result = await waitForScriptTask(step.task, previousRunId);
+                    if (result.cancelled || scriptActionState.cancelled) {
+                        showToast(`${step.label} stopped.`, 'warning');
+                        break;
+                    }
+                    if (!result.ok) {
+                        throw new Error(`${step.label} failed: ${result.last || 'unknown error'}`);
+                    }
+                    completed += 1;
                 }
-            }
-        });
-
-        document.getElementById('btn-review-script').addEventListener('click', async () => {
-            try {
-                await API.post('/api/review_script', {});
-                pollLogs('review', 'script-logs');
-            } catch (e) {
-                showToast("Failed to start review: " + e.message, 'error');
-            }
-        });
-
-        document.getElementById('btn-review-script-contextual').addEventListener('click', async () => {
-            try {
-                const rawWindow = parseInt(document.getElementById('review-context-window').value, 10);
-                const windowSize = Number.isFinite(rawWindow) ? Math.max(1, Math.min(rawWindow, 12)) : 4;
-                const result = await API.post('/api/review_script_contextual', { window_size: windowSize });
-                const estimateEl = document.getElementById('review-context-estimate');
-                if (estimateEl) {
-                    estimateEl.innerText = result.estimated_calls
-                        ? `Estimated LLM calls: ~${result.estimated_calls} for ${result.total_entries} entries with batches of ${result.batch_size}.`
-                        : 'Contextual review started.';
+                if (completed === steps.length) {
+                    showToast(mode === 'all' ? 'All three script actions completed.' : 'Script action completed.', 'success');
                 }
-                pollLogs('review', 'script-logs');
             } catch (e) {
-                showToast("Failed to start contextual review: " + e.message, 'error');
+                if (e.message !== 'No file selected.') {
+                    showToast(e.message, 'error');
+                }
+            } finally {
+                scriptActionState.cancelled = false;
+                setScriptActionUI(null);
             }
-        });
+        }
+
+        async function stopScriptActions() {
+            if (!scriptActionState.mode) return;
+            scriptActionState.cancelled = true;
+            const stopBtn = document.getElementById('btn-stop-script-actions');
+            if (stopBtn) stopBtn.disabled = true;
+            await Promise.all([
+                API.post('/api/cancel_script', {}).catch(() => {}),
+                API.post('/api/cancel_review', {}).catch(() => {})
+            ]);
+        }
+
+        document.getElementById('btn-gen-script').addEventListener('click', () => runScriptActions('generate'));
+        document.getElementById('btn-review-script').addEventListener('click', () => runScriptActions('review'));
+        document.getElementById('btn-review-script-contextual').addEventListener('click', () => runScriptActions('contextual'));
+        document.getElementById('btn-review-all').addEventListener('click', () => runScriptActions('all'));
+        document.getElementById('btn-stop-script-actions').addEventListener('click', stopScriptActions);
 
         // --- Persona Generation ---
         function toggleAdvancedPersonaOptions() {

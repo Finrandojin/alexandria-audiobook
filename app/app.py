@@ -355,12 +355,12 @@ class BatchPreparerRequest(BaseModel):
 
 # Global state for process tracking
 process_state = {
-    "script": {"running": False, "logs": []},
+    "script": {"running": False, "logs": [], "cancel": False, "process": None, "run_id": 0},
     "persona": {"running": False, "logs": [], "cancel": False, "process": None},
     "audio": {"running": False, "logs": [], "cancel": False},
     "audacity_export": {"running": False, "logs": []},
     "m4b_export": {"running": False, "logs": []},
-    "review": {"running": False, "logs": []},
+    "review": {"running": False, "logs": [], "cancel": False, "process": None, "run_id": 0},
     "lora_training": {"running": False, "logs": []},
     "dataset_gen": {"running": False, "logs": []},
     "dataset_builder": {"running": False, "logs": [], "cancel": False},
@@ -373,6 +373,7 @@ def run_process(command: List[str], task_name: str):
     state = process_state[task_name]
     state["running"] = True
     state["logs"] = []
+    state["run_id"] = state.get("run_id", 0) + 1
 
     logger.info(f"Starting task {task_name}: {' '.join(command)}")
 
@@ -428,12 +429,18 @@ def _stream_subprocess_to_logs(command: List[str], cwd: str, state: dict, log_pr
     reader = threading.Thread(target=_reader, args=(process.stdout, log_queue), daemon=True)
     reader.start()
 
+    cancel_requested_at = None
     while True:
+        # Honour cancellation even while the child is producing output.
+        if state.get("cancel") and process.poll() is None:
+            if cancel_requested_at is None:
+                cancel_requested_at = time.monotonic()
+                process.terminate()
+            elif time.monotonic() - cancel_requested_at > 5:
+                process.kill()
         try:
             line = log_queue.get(timeout=0.05)
         except queue.Empty:
-            if state.get("cancel"):
-                process.terminate()
             continue
         if line is None:
             break
@@ -760,8 +767,24 @@ async def generate_script(background_tasks: BackgroundTasks, request: GenerateSc
             "--speaker-name", request.speaker_name or "Narrator",
             "--instruct", request.instruct or "Neutral narration.",
         ]
+    process_state["script"]["cancel"] = False
     background_tasks.add_task(run_process, cmd, "script")
     return {"status": "started"}
+
+@app.post("/api/cancel_script")
+async def cancel_script():
+    """Request cancellation of the currently running script generation."""
+    state = process_state["script"]
+    if not state.get("running"):
+        return {"status": "idle"}
+    state["cancel"] = True
+    proc = state.get("process")
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    return {"status": "cancelling"}
 
 @app.post("/api/review_script")
 async def review_script(background_tasks: BackgroundTasks):
@@ -771,6 +794,7 @@ async def review_script(background_tasks: BackgroundTasks):
     if process_state["review"]["running"]:
         raise HTTPException(status_code=400, detail="Script review already running")
 
+    process_state["review"]["cancel"] = False
     background_tasks.add_task(run_process, [sys.executable, "-u", "review_script.py"], "review")
     return {"status": "started"}
 
@@ -800,6 +824,7 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
             review_batch_size = 25
 
     estimated_calls = ceil(total_entries / review_batch_size) if total_entries else 0
+    process_state["review"]["cancel"] = False
     background_tasks.add_task(
         run_process,
         [sys.executable, "-u", "review_script.py", "--context-window", str(window_size)],
@@ -813,6 +838,21 @@ async def review_script_contextual(request: ContextualReviewRequest, background_
         "total_entries": total_entries,
         "estimated_calls": estimated_calls,
     }
+
+@app.post("/api/cancel_review")
+async def cancel_review():
+    """Request cancellation of the currently running script review."""
+    state = process_state["review"]
+    if not state.get("running"):
+        return {"status": "idle"}
+    state["cancel"] = True
+    proc = state.get("process")
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    return {"status": "cancelling"}
 
 @app.get("/api/annotated_script")
 async def get_annotated_script():
