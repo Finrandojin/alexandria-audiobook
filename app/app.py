@@ -1066,6 +1066,15 @@ async def get_voices():
             "spoken_share": round(line_count / character_total * 100, 1)
                             if character_total and not is_narrator else 0.0,
         })
+
+    # Narrator first, then characters by speaking share (descending), name as
+    # tiebreaker. character_total is the same for every entry, so ordering by
+    # spoken_lines is equivalent to ordering by spoken_share.
+    result.sort(key=lambda voice: (
+        voice["name"].upper() != "NARRATOR",
+        -voice["spoken_lines"],
+        voice["name"].casefold(),
+    ))
     return result
 
 
