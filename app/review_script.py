@@ -77,8 +77,14 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                  previous_tail=None, source_context=None, max_retries=2,
                  system_prompt=None, user_prompt_template=None,
                  max_tokens=8000, temperature=0.4, top_p=0.8, top_k=20,
-                 min_p=0, presence_penalty=0.0, banned_tokens=None):
-    """Send a batch of script entries through the LLM for review and correction."""
+                 min_p=0, presence_penalty=0.0, banned_tokens=None,
+                 reasoning_effort=None):
+    """Send a batch of script entries through the LLM for review and correction.
+
+    reasoning_effort: for reasoning models, hidden reasoning tokens are billed
+    against max_tokens. Use "none" (or "minimal") for this structured task so
+    the whole budget goes to the JSON answer instead of into thinking.
+    """
     sys_prompt = system_prompt or REVIEW_SYSTEM_PROMPT
     usr_template = user_prompt_template or REVIEW_USER_PROMPT
 
@@ -101,29 +107,43 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
 
     for attempt in range(max_retries + 1):
         try:
-            response = client.chat.completions.create(
-                model=model_name,
-                messages=[
+            request_kwargs = {
+                "model": model_name,
+                "messages": [
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
-                temperature=temperature,
-                top_p=top_p,
-                presence_penalty=presence_penalty,
-                max_tokens=max_tokens,
-                extra_body={
+                "temperature": temperature,
+                "top_p": top_p,
+                "presence_penalty": presence_penalty,
+                "max_tokens": max_tokens,
+                "extra_body": {
                     k: v for k, v in {
                         "top_k": top_k,
                         "min_p": min_p,
                         "banned_tokens": banned_tokens if banned_tokens else None,
                     }.items() if v is not None
                 }
-            )
+            }
+            if reasoning_effort:
+                request_kwargs["reasoning_effort"] = reasoning_effort
+            try:
+                response = client.chat.completions.create(**request_kwargs)
+            except Exception as e:
+                # Provider may not support reasoning_effort — retry without it.
+                if reasoning_effort:
+                    print(f"  reasoning_effort={reasoning_effort} rejected ({e}); retrying without it")
+                    request_kwargs.pop("reasoning_effort", None)
+                    response = client.chat.completions.create(**request_kwargs)
+                else:
+                    raise
 
             choice = response.choices[0]
-            text = choice.message.content.strip()
+            text = (choice.message.content or "").strip()
             finish_reason = choice.finish_reason
             usage = getattr(response, 'usage', None)
+            details = getattr(usage, 'completion_tokens_details', None)
+            reasoning_tokens = getattr(details, 'reasoning_tokens', None) if details else None
 
             # Log raw response
             log_dir = os.path.join(os.path.dirname(__file__), "..", "logs")
@@ -133,7 +153,10 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
                 lf.write(f"\n{'='*80}\n")
                 lf.write(f"BATCH {batch_num}/{total_batches} | attempt {attempt + 1} | finish_reason={finish_reason}\n")
                 if usage:
-                    lf.write(f"tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}\n")
+                    lf.write(f"tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}")
+                    if reasoning_tokens is not None:
+                        lf.write(f" (reasoning={reasoning_tokens})")
+                    lf.write("\n")
                 lf.write(f"{'─'*80}\n")
                 lf.write(text)
                 lf.write(f"\n{'='*80}\n")
@@ -141,10 +164,17 @@ def review_batch(client, model_name, batch_entries, batch_num, total_batches,
             print(f"  finish_reason={finish_reason}", end="")
             if usage:
                 print(f" | tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}", end="")
+                if reasoning_tokens is not None:
+                    print(f" (reasoning={reasoning_tokens})", end="")
             print()
 
             if finish_reason == "length":
-                print(f"  WARNING: Response was truncated (hit max_tokens={max_tokens}). Consider increasing max_tokens or reducing batch size.")
+                if reasoning_tokens and not text:
+                    print(f"  WARNING: The whole max_tokens={max_tokens} budget was consumed by hidden reasoning "
+                          f"({reasoning_tokens} reasoning tokens) before any output. Set generation.reasoning_effort "
+                          f"to \"none\" in config.json or reduce the batch size.")
+                else:
+                    print(f"  WARNING: Response was truncated (hit max_tokens={max_tokens}). Consider increasing max_tokens or reducing batch size.")
 
         except Exception as e:
             print(f"Error calling LLM API (attempt {attempt + 1}): {e}")
@@ -306,10 +336,12 @@ def main():
     min_p = generation_config.get("min_p", 0)
     presence_penalty = generation_config.get("presence_penalty", 0.0)
     banned_tokens = generation_config.get("banned_tokens", [])
+    reasoning_effort = generation_config.get("reasoning_effort", "none")
 
     print(f"Connecting to: {base_url}")
     print(f"Using model: {model_name}")
     print(f"Batch size: {batch_size} entries, Max tokens: {max_tokens}")
+    print(f"Reasoning effort: {reasoning_effort or 'provider default'}")
     if banned_tokens:
         print(f"Banned tokens: {banned_tokens}")
 
@@ -363,7 +395,8 @@ def main():
                 top_k=top_k,
                 min_p=min_p,
                 presence_penalty=presence_penalty,
-                banned_tokens=banned_tokens
+                banned_tokens=banned_tokens,
+                reasoning_effort=reasoning_effort
             )
 
             if corrected is None:
@@ -435,7 +468,8 @@ def main():
                 top_k=top_k,
                 min_p=min_p,
                 presence_penalty=presence_penalty,
-                banned_tokens=banned_tokens
+                banned_tokens=banned_tokens,
+                reasoning_effort=reasoning_effort
             )
 
             if corrected is None:

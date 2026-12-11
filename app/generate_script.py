@@ -230,8 +230,13 @@ def split_into_chunks(text, max_size=3000):
 
     return chunks
 
-def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None, max_retries=2, system_prompt=None, user_prompt_template=None, max_tokens=4096, temperature=0.6, top_p=0.8, top_k=0, min_p=0, presence_penalty=0.0, banned_tokens=None):
-    """Process a text chunk and return JSON script entries"""
+def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None, max_retries=2, system_prompt=None, user_prompt_template=None, max_tokens=4096, temperature=0.6, top_p=0.8, top_k=0, min_p=0, presence_penalty=0.0, banned_tokens=None, reasoning_effort=None):
+    """Process a text chunk and return JSON script entries.
+
+    reasoning_effort: for reasoning models, hidden reasoning tokens are billed
+    against max_tokens. Use "none" (or "minimal") for this structured task so
+    the whole budget goes to the JSON answer instead of into thinking.
+    """
     # Use provided prompts or fall back to defaults
     sys_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
     usr_template = user_prompt_template or DEFAULT_USER_PROMPT
@@ -265,29 +270,43 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
 
     for attempt in range(max_retries + 1):
         try:
-            response = client.chat.completions.create(
-                model=model_name,
-                messages=[
+            request_kwargs = {
+                "model": model_name,
+                "messages": [
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
-                temperature=temperature,
-                top_p=top_p,
-                presence_penalty=presence_penalty,
-                max_tokens=max_tokens,
-                extra_body={
+                "temperature": temperature,
+                "top_p": top_p,
+                "presence_penalty": presence_penalty,
+                "max_tokens": max_tokens,
+                "extra_body": {
                     k: v for k, v in {
                         "top_k": top_k if top_k else None,
                         "min_p": min_p if min_p else None,
                         "banned_tokens": banned_tokens if banned_tokens else None,
                     }.items() if v is not None
                 }
-            )
+            }
+            if reasoning_effort:
+                request_kwargs["reasoning_effort"] = reasoning_effort
+            try:
+                response = client.chat.completions.create(**request_kwargs)
+            except Exception as e:
+                # Provider may not support reasoning_effort — retry without it.
+                if reasoning_effort:
+                    print(f"  reasoning_effort={reasoning_effort} rejected ({e}); retrying without it")
+                    request_kwargs.pop("reasoning_effort", None)
+                    response = client.chat.completions.create(**request_kwargs)
+                else:
+                    raise
 
             choice = response.choices[0]
-            text = choice.message.content.strip()
+            text = (choice.message.content or "").strip()
             finish_reason = choice.finish_reason
             usage = getattr(response, 'usage', None)
+            details = getattr(usage, 'completion_tokens_details', None)
+            reasoning_tokens = getattr(details, 'reasoning_tokens', None) if details else None
 
             # Log raw response for debugging
             log_dir = os.path.join(os.path.dirname(__file__), "..", "logs")
@@ -297,7 +316,10 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
                 lf.write(f"\n{'='*80}\n")
                 lf.write(f"CHUNK {chunk_num}/{total_chunks} | attempt {attempt + 1} | finish_reason={finish_reason}\n")
                 if usage:
-                    lf.write(f"tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}\n")
+                    lf.write(f"tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}")
+                    if reasoning_tokens is not None:
+                        lf.write(f" (reasoning={reasoning_tokens})")
+                    lf.write("\n")
                 lf.write(f"{'─'*80}\n")
                 lf.write(text)
                 lf.write(f"\n{'='*80}\n")
@@ -305,10 +327,17 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
             print(f"  finish_reason={finish_reason}", end="")
             if usage:
                 print(f" | tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}", end="")
+                if reasoning_tokens is not None:
+                    print(f" (reasoning={reasoning_tokens})", end="")
             print()
 
             if finish_reason == "length":
-                print(f"  WARNING: Response was truncated (hit max_tokens={max_tokens}). Consider increasing max_tokens.")
+                if reasoning_tokens and not text:
+                    print(f"  WARNING: The whole max_tokens={max_tokens} budget was consumed by hidden reasoning "
+                          f"({reasoning_tokens} reasoning tokens) before any output. Set generation.reasoning_effort "
+                          f"to \"none\" in config.json or reduce the chunk size.")
+                else:
+                    print(f"  WARNING: Response was truncated (hit max_tokens={max_tokens}). Consider increasing max_tokens.")
 
         except Exception as e:
             print(f"Error calling LLM API (attempt {attempt + 1}): {e}")
@@ -449,10 +478,12 @@ def main():
     min_p = generation_config.get("min_p", 0)
     presence_penalty = generation_config.get("presence_penalty", 0.0)
     banned_tokens = generation_config.get("banned_tokens", [])
+    reasoning_effort = generation_config.get("reasoning_effort", "none")
 
     print(f"Connecting to: {base_url}")
     print(f"Using model: {model_name}")
     print(f"Chunk size: {chunk_size} chars, Max tokens: {max_tokens}")
+    print(f"Reasoning effort: {reasoning_effort or 'provider default'}")
     if banned_tokens:
         print(f"Banned tokens: {banned_tokens}")
 
@@ -484,7 +515,8 @@ def main():
             top_k=top_k,
             min_p=min_p,
             presence_penalty=presence_penalty,
-            banned_tokens=banned_tokens
+            banned_tokens=banned_tokens,
+            reasoning_effort=reasoning_effort
         )
         all_entries.extend(entries)
         print(f"  Got {len(entries)} entries")
