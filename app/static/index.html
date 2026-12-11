@@ -119,6 +119,7 @@
                                 <select class="form-select" id="tts-mode" onchange="toggleTTSMode()">
                                     <option value="external">External Server</option>
                                     <option value="local">Local Model</option>
+                                    <option value="fish">Fish Audio</option>
                                 </select>
                                 <div class="form-text">Local loads model in-process; External connects to a Gradio TTS server</div>
                             </div>
@@ -154,7 +155,7 @@
                                 </select>
                                 <div class="form-text">Language for audio synthesis only. To generate scripts in another language, edit the prompts under Prompt Settings (Advanced).</div>
                             </div>
-                            <div class="col-md-2">
+                            <div class="col-md-2" id="parallel-workers-group">
                                 <label class="form-label">Parallel Workers</label>
                                 <input type="number" class="form-control" id="parallel-workers" value="2" min="1">
                                 <div class="form-text">Concurrent TTS requests</div>
@@ -163,6 +164,42 @@
                                 <label class="form-label">Batch Seed</label>
                                 <input type="number" class="form-control" id="batch-seed" placeholder="-1 (random)">
                                 <div class="form-text">Seed for reproducibility</div>
+                            </div>
+                        </div>
+                        <div class="row mb-3" id="fish-options" style="display:none;">
+                            <div class="col-md-4">
+                                <label class="form-label" for="fish-key">Fish Audio API Key</label>
+                                <input type="text" class="form-control" id="fish-key" autocomplete="off">
+                            </div>
+                            <div class="col-md-4">
+                                <label class="form-label" for="fish-model">Model</label>
+                                <div class="input-group">
+                                    <select class="form-select" id="fish-model"></select>
+                                    <button type="button" class="btn btn-outline-secondary" onclick="loadFishModels()" title="Refresh Fish models" aria-label="Refresh Fish models"><i class="fas fa-rotate"></i></button>
+                                </div>
+                                <div class="form-text" id="fish-model-status" role="status"></div>
+                            </div>
+                            <div class="col-md-4">
+                                <label class="form-label" for="fish-concurrency">Concurrent Requests</label>
+                                <input type="number" class="form-control" id="fish-concurrency" min="1" max="32" value="3">
+                            </div>
+                        </div>
+                        <div id="fish-audio-llm-options" style="display:none;">
+                            <h6>Fish Voice Analysis (Audio LLM)</h6>
+                            <div class="row mb-3">
+                                <div class="col-md-5">
+                                    <label class="form-label" for="fish-audio-llm-url">Base URL</label>
+                                    <input type="text" class="form-control" id="fish-audio-llm-url" placeholder="https://api.openai.com/v1">
+                                </div>
+                                <div class="col-md-4">
+                                    <label class="form-label" for="fish-audio-llm-key">API Key</label>
+                                    <input type="text" class="form-control" id="fish-audio-llm-key" autocomplete="off">
+                                </div>
+                                <div class="col-md-3">
+                                    <label class="form-label" for="fish-audio-llm-model">Audio Model</label>
+                                    <input type="text" class="form-control" id="fish-audio-llm-model">
+                                </div>
+                                <div class="form-text">Reference audio is sent to this OpenAI-compatible audio model for analysis.</div>
                             </div>
                         </div>
                         <div class="row mb-3" id="tts-local-options" style="display:none;">
@@ -411,9 +448,23 @@
                     <span id="voice-save-status" class="text-muted small"></span>
                 </div>
                 <div class="card-body">
+                    <div id="fish-match-error" class="alert alert-danger d-none" role="alert" aria-live="assertive">
+                        <div class="d-flex align-items-start gap-2">
+                            <div class="flex-grow-1">
+                                <div class="fw-semibold mb-1">Voice matching failed</div>
+                                <div id="fish-match-error-text" style="white-space: pre-line;"></div>
+                            </div>
+                            <button type="button" class="btn-close" aria-label="Dismiss error" onclick="dismissFishMatchError()"></button>
+                        </div>
+                    </div>
                     <p>Voices are detected from the generated script. Changes are saved automatically.</p>
                     <div class="d-flex align-items-center gap-3 mb-2 flex-wrap">
                         <button class="btn btn-outline-primary" id="btn-gen-personas" onclick="generatePersonas()"><i class="fas fa-user-robot me-1"></i>Generate Personas</button>
+                        <button class="btn btn-outline-primary" id="btn-match-fish" onclick="matchFishVoices()" style="display:none;"><i class="fas fa-users me-1"></i>Match with existing Fish voices</button>
+                        <div class="input-group input-group-sm" id="fish-speed-group" style="width: 310px; display:none;">
+                            <span class="input-group-text">Speed of all Fish Voices</span>
+                            <input type="number" class="form-control" id="fish-speed" min="0.5" max="2" step="0.05" value="1" aria-label="Speed of all Fish voices" title="Applied to all Fish voices, including voices assigned later" onchange="saveFishSpeed(this)">
+                        </div>
                         <div class="form-check form-switch m-0">
                             <input class="form-check-input" type="checkbox" id="advanced-persona-toggle" onchange="toggleAdvancedPersonaOptions()">
                             <label class="form-check-label" for="advanced-persona-toggle">Advanced</label>
@@ -423,7 +474,7 @@
                             <input class="form-control" id="persona-batch-size" type="number" min="1" max="200" value="40">
                         </div>
                         <button class="btn btn-outline-danger" id="btn-cancel-personas" onclick="cancelPersonas()" style="display:none;"><i class="fas fa-stop me-1"></i>Cancel</button>
-                        <span id="persona-status" class="text-muted small"></span>
+                        <span id="persona-status" class="text-muted small" role="status" aria-live="polite"></span>
                     </div>
                     <div id="voices-list"></div>
                 </div>
@@ -1160,11 +1211,49 @@
 
         // --- Setup Tab ---
 
+        let fishModelsRequested = false;
+
+        function selectFishModel(model) {
+            const select = document.getElementById('fish-model');
+            if (model && !Array.from(select.options).some(option => option.value === model)) {
+                select.add(new Option(model, model));
+            }
+            select.value = model;
+        }
+
+        async function loadFishModels() {
+            fishModelsRequested = true;
+            const select = document.getElementById('fish-model');
+            const status = document.getElementById('fish-model-status');
+            status.classList.remove('text-danger');
+            status.textContent = 'Loading Fish Audio models...';
+            try {
+                const models = await API.get('/api/fish/models');
+                const selected = select.value;
+                select.replaceChildren(...models.map(model => new Option(model, model)));
+                selectFishModel(selected);
+                status.textContent = selected && !models.includes(selected)
+                    ? 'The saved model is not in the current Fish Audio model list.'
+                    : '';
+                status.classList.toggle('text-danger', !!status.textContent);
+            } catch (error) {
+                status.textContent = 'Could not load Fish Audio models. Try refreshing.';
+                status.classList.add('text-danger');
+                console.error('Failed to load Fish Audio models:', error);
+            }
+        }
+
         function toggleTTSMode() {
             const mode = document.getElementById('tts-mode').value;
             document.getElementById('tts-url-group').style.display = mode === 'external' ? '' : 'none';
             document.getElementById('tts-device-group').style.display = mode === 'local' ? '' : 'none';
             document.getElementById('tts-local-options').style.display = mode === 'local' ? '' : 'none';
+            document.getElementById('fish-options').style.display = mode === 'fish' ? '' : 'none';
+            document.getElementById('fish-audio-llm-options').style.display = mode === 'fish' ? '' : 'none';
+            document.getElementById('btn-match-fish').style.display = mode === 'fish' ? '' : 'none';
+            document.getElementById('fish-speed-group').style.display = mode === 'fish' ? '' : 'none';
+            document.getElementById('parallel-workers-group').style.display = mode === 'fish' ? 'none' : '';
+            if (mode === 'fish' && !fishModelsRequested) loadFishModels();
         }
 
         async function loadConfig() {
@@ -1178,6 +1267,15 @@
                 document.getElementById('llm-model').value = config.llm.model_name;
                 document.getElementById('tts-mode').value = config.tts.mode || 'external';
                 document.getElementById('tts-url').value = config.tts.url || 'http://127.0.0.1:7860';
+                const fishTts = config.tts.fish || {};
+                document.getElementById('fish-key').value = fishTts.api_key || '';
+                const fishSpeed = Number(fishTts.speed);
+                document.getElementById('fish-speed').value = Number.isFinite(fishSpeed) && fishSpeed >= 0.5 && fishSpeed <= 2 ? fishSpeed : 1;
+                document.getElementById('fish-audio-llm-url').value = fishTts.audio_llm?.base_url || '';
+                document.getElementById('fish-audio-llm-key').value = fishTts.audio_llm?.api_key || '';
+                document.getElementById('fish-audio-llm-model').value = fishTts.audio_llm?.model_name || '';
+                selectFishModel(fishTts.model || 's2.1-pro');
+                document.getElementById('fish-concurrency').value = fishTts.concurrency || 3;
                 document.getElementById('tts-device').value = config.tts.device || 'auto';
                 document.getElementById('tts-language').value = config.tts.language || 'English';
                 document.getElementById('parallel-workers').value = config.tts.parallel_workers || 2;
@@ -1356,6 +1454,17 @@
                 tts: {
                     mode: document.getElementById('tts-mode').value,
                     url: document.getElementById('tts-url').value,
+                    fish: {
+                        api_key: document.getElementById('fish-key').value.trim(),
+                        model: document.getElementById('fish-model').value,
+                        concurrency: Math.max(1, Math.min(32, parseInt(document.getElementById('fish-concurrency').value) || 3)),
+                        speed: Math.max(0.5, Math.min(2, parseFloat(document.getElementById('fish-speed').value) || 1)),
+                        audio_llm: {
+                            base_url: document.getElementById('fish-audio-llm-url').value.trim(),
+                            api_key: document.getElementById('fish-audio-llm-key').value.trim(),
+                            model_name: document.getElementById('fish-audio-llm-model').value.trim()
+                        }
+                    },
                     device: document.getElementById('tts-device').value,
                     language: document.getElementById('tts-language').value,
                     parallel_workers: parallelWorkers,
@@ -1568,12 +1677,85 @@
         // --- Voices Tab ---
         const AVAILABLE_VOICES = ["Aiden", "Dylan", "Eric", "Ono_anna", "Ryan", "Serena", "Sohee", "Uncle_fu", "Vivian"];
 
+        const FISH_UNUSED_GROUP_LABEL = 'My Fish voices \u2014 not used in this book yet';
+
+        function fishVoicePicker(extraClass = 'mt-2') {
+            return `<div class="input-group ${extraClass}" style="min-width:0;">
+                <select class="form-select fish-voice-picker" style="min-width:9rem;" aria-label="Existing Fish Audio voice" onchange="selectFishVoice(this)">
+                    <option value="">-- Select existing Fish voice --</option>
+                </select>
+                <button type="button" class="btn btn-outline-secondary" onclick="previewFishVoice(this)" title="Preview Fish voice" aria-label="Preview Fish voice"><i class="fas fa-play"></i></button>
+                <button type="button" class="btn btn-outline-secondary" onclick="loadFishVoices(this)" title="Refresh Fish voices" aria-label="Refresh Fish voices"><i class="fas fa-rotate"></i></button>
+            </div>`;
+        }
+
+        function usedFishVoiceIds() {
+            const used = new Set();
+            document.querySelectorAll('.voice-card').forEach(card => {
+                const type = card.querySelector('.voice-type:checked');
+                if (!type || type.value !== 'custom') return;
+                const input = card.querySelector('.voice-select');
+                if (input && input.value) used.add(input.value);
+            });
+            return used;
+        }
+
+        function highlightCharacterName(text, name) {
+            const escaped = escapeHtml(text || '');
+            if (!name) return escaped;
+            const pattern = escapeHtml(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            return escaped.replace(new RegExp(`(?<!\\w)${pattern}(?!\\w)`, 'gi'), match => `<strong>${match}</strong>`);
+        }
+
+        function voiceContext(voice) {
+            const context = voice.voice_context;
+            if (!context || !Array.isArray(context.entries) || context.entries.length === 0) return '';
+            const lines = context.entries.map(entry =>
+                `<div>${entry.speaker ? `<strong>${escapeHtml(entry.speaker)}:</strong> ` : ''}${highlightCharacterName(entry.text, voice.name)}</div>`
+            ).join('');
+            return `<div class="small mb-3 ps-2 border-start" style="overflow-wrap:anywhere; max-height:12rem; overflow-y:auto;">${lines}</div>`;
+        }
+
+        function fishMatchedTraits(config) {
+            const traits = config && config.matched_traits;
+            if (!traits) return '';
+            const parts = [traits.gender, traits.age]
+                .concat(Array.isArray(traits.adjectives) ? traits.adjectives : [])
+                .filter(part => part && String(part).trim());
+            if (!parts.length) return '';
+            const label = parts.map(part => escapeHtml(String(part))).join(' · ');
+            return `<div class="fish-matched-traits small text-muted" style="min-width:0;" title="How the AI reads this character from the text (used for Fish voice matching)">
+                <span class="fw-semibold">AI character analysis:</span> ${label}</div>`;
+        }
+
+        function voiceShare(voice) {
+            if (/^narrator$/i.test(voice.name || '')) return '';
+            const total = Number(voice.character_total ?? voice.spoken_total);
+            const count = Number(voice.spoken_lines);
+            if (!Number.isFinite(total) || total <= 0) return '';
+            const lines = Number.isFinite(count) ? count : 0;
+            const share = Number.isFinite(Number(voice.spoken_share))
+                ? Number(voice.spoken_share)
+                : (lines / total) * 100;
+            const percent = share.toLocaleString(undefined, { maximumFractionDigits: 1 });
+            return `<div class="small text-muted mb-3 ps-2" style="max-width:22rem;" title="Share of non-narrator spoken passages assigned to this speaker">
+                <div class="d-flex justify-content-between align-items-center">
+                    <span><strong>${percent}%</strong> of non-narrator spoken passages</span>
+                    <span>${lines} / ${total}</span>
+                </div>
+                <div class="progress mt-1" style="height:4px;" role="progressbar" aria-label="Share of non-narrator spoken passages" aria-valuenow="${share}" aria-valuemin="0" aria-valuemax="100">
+                    <div class="progress-bar" style="width:${Math.min(100, share)}%"></div>
+                </div>
+            </div>`;
+        }
+
         function createVoiceCard(voice, index) {
             const config = voice.config || {};
             const voiceType = config.type || 'custom';
+            const fishMode = document.getElementById('tts-mode').value === 'fish';
 
             return `
-                <div class="card voice-card mb-3" data-voice="${escapeHtml(voice.name)}">
+                <div class="card voice-card mb-3" data-voice="${escapeHtml(voice.name)}" data-matched-traits="${escapeHtml(JSON.stringify(config.matched_traits || null))}">
                     <div class="card-body">
                         <div class="row">
                             <div class="col-md-3">
@@ -1588,6 +1770,8 @@
                                 </select>
                             </div>
                             <div class="col-md-9">
+                                ${voiceContext(voice)}
+                                ${voiceShare(voice)}
                                 <div class="mb-2">
                                     <div class="form-check form-check-inline">
                                         <input class="form-check-input voice-type" type="radio" name="type_${index}" value="custom" ${voiceType === 'custom' ? 'checked' : ''} onchange="toggleVoiceType(this)">
@@ -1615,14 +1799,23 @@
                                 <div class="custom-opts" style="display: ${voiceType === 'custom' ? 'block' : 'none'}">
                                     <div class="row g-2">
                                         <div class="col-md-6">
-                                            <select class="form-select voice-select">
-                                                ${AVAILABLE_VOICES.map(v => `<option value="${v}" ${config.voice === v ? 'selected' : ''}>${v}</option>`).join('')}
-                                            </select>
+                                            ${fishMode
+                                              ? `<div class="input-group">
+                                                     <input type="text" class="form-control voice-select" placeholder="Fish voice ID" value="${escapeHtml(config.voice || '')}">
+                                                     <button type="button" class="btn btn-outline-secondary" onclick="previewFishVoice(this)" title="Preview Fish voice" aria-label="Preview Fish voice"><i class="fas fa-play"></i></button>
+                                                 </div>`
+                                              : `<select class="form-select voice-select">
+                                                    ${AVAILABLE_VOICES.map(v => `<option value="${v}" ${config.voice === v ? 'selected' : ''}>${v}</option>`).join('')}
+                                                 </select>`}
                                         </div>
                                         <div class="col-md-6">
                                             <input type="text" class="form-control character-style" placeholder="Character style (e.g. refined aristocratic tone, heavy Scottish accent)" value="${escapeHtml(config.character_style || config.default_style || '')}">
                                         </div>
                                     </div>
+                                    ${fishMode ? `<div class="d-flex align-items-center gap-2 mt-2 flex-nowrap">
+                                        ${fishVoicePicker('flex-grow-1')}
+                                        ${fishMatchedTraits(config)}
+                                    </div>` : ''}
                                 </div>
 
                                 <!-- Built-in LoRA Options -->
@@ -1659,6 +1852,7 @@
 
                                 <!-- Clone Options -->
                                 <div class="clone-opts" style="display: ${voiceType === 'clone' ? 'block' : 'none'}">
+                                    ${fishMode ? fishVoicePicker() : ''}
                                     <div class="row g-2 mb-2 align-items-center">
                                         <div class="col">
                                             <select class="form-select designed-voice-select" onchange="onDesignedVoiceSelect(this)">
@@ -1683,6 +1877,7 @@
                                         <button class="btn btn-sm btn-outline-secondary clone-play-btn" onclick="playCloneVoice(this)" title="Play reference audio" style="display:${config.ref_audio ? 'inline-block' : 'none'}"><i class="fas fa-play"></i></button>
                                         <button class="btn btn-sm btn-outline-danger clone-delete-btn" onclick="deleteCloneVoice(this)" title="Delete uploaded voice" style="display:${config.ref_audio && (window._cloneVoicesCache || []).some(v => config.ref_audio.includes(v.filename)) ? 'inline-block' : 'none'}"><i class="fas fa-trash"></i></button>
                                     </div>
+                                    ${fishMode ? `<button class="btn btn-sm btn-outline-primary mt-2" onclick="cloneFishVoice(this)"><i class="fas fa-cloud-upload-alt"></i> Clone to Fish Audio</button>` : ''}
                                 </div>
 
                                 <!-- LoRA Options -->
@@ -1727,6 +1922,167 @@
             debouncedSaveVoices();
         };
 
+        function updateFishVoicePickers() {
+            const voices = window._fishVoices || [];
+            const optionsFor = list => list.map(v => {
+                const traits = v.traits;
+                const description = traits ? ` (${[traits.gender, traits.age, ...traits.adjectives].join(', ')})` : '';
+                return `<option value="${escapeHtml(v.id)}">${escapeHtml(v.name + description)}</option>`;
+            }).join('');
+            const group = (label, list) => {
+                const options = optionsFor(list);
+                return options ? `<optgroup label="${label}">${options}</optgroup>` : '';
+            };
+            const own = voices.filter(v => v.source === 'own');
+            const used = usedFishVoiceIds();
+            const options = '<option value="">-- Select existing Fish voice --</option>' +
+                group(FISH_UNUSED_GROUP_LABEL, own.filter(v => !used.has(v.id))) +
+                group('My Fish voices', own) +
+                group('Licensed voices', voices.filter(v => v.source === 'licensed'));
+
+            document.querySelectorAll('.voice-card').forEach(card => {
+                if (!card.querySelector('.fish-voice-picker')) return;
+                const type = card.querySelector('.voice-type:checked');
+                const current = type && type.value === 'custom'
+                    ? card.querySelector('.voice-select').value : '';
+                card.querySelectorAll('.fish-voice-picker').forEach(select => {
+                    select.innerHTML = options;
+                    select.value = voices.some(v => v.id === current) ? current : '';
+                });
+            });
+        }
+
+        window.selectFishVoice = (select) => {
+            if (!select.value) return;
+            const card = select.closest('.voice-card');
+            card.querySelector('.voice-select').value = select.value;
+            const radio = card.querySelector('.voice-type[value="custom"]');
+            radio.checked = true;
+            toggleVoiceType(radio);
+            updateFishVoicePickers();
+        };
+
+        window.previewFishVoice = async (button) => {
+            const card = button.closest('.voice-card');
+            const picker = card.querySelector('.fish-voice-picker');
+            const isCustom = card.querySelector('.voice-type:checked').value === 'custom';
+            const voiceId = isCustom
+                ? (card.querySelector('.voice-select') || {}).value
+                : (picker || {}).value;
+            if (!voiceId || !voiceId.trim()) {
+                showToast('Select or enter a Fish voice ID first', 'error');
+                return;
+            }
+            button.disabled = true;
+            try {
+                const response = await fetch('/api/fish/preview', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({voice_id: voiceId.trim(), speaker: card.dataset.voice || ''})
+                });
+                await API._handleError(response);
+                const audio = new Audio(URL.createObjectURL(await response.blob()));
+                audio.onended = () => URL.revokeObjectURL(audio.src);
+                audio.onerror = () => URL.revokeObjectURL(audio.src);
+                await audio.play();
+            } catch (e) {
+                showToast(e.message, 'error');
+            } finally {
+                button.disabled = false;
+            }
+        };
+
+        window.loadFishVoices = async (button, silent = false) => {
+            if (button) button.disabled = true;
+            try {
+                const ownRequest = API.get('/api/fish/voices?scope=own');
+                const licensedRequest = API.get('/api/fish/voices?scope=licensed').catch(() => []);
+                const own = await ownRequest;
+                // Show personal voices right away; the licensed library is much
+                // larger and can take a few seconds to arrive.
+                window._fishVoices = own;
+                updateFishVoicePickers();
+                const licensed = await licensedRequest;
+                const ownIds = new Set(own.map(v => v.id));
+                window._fishVoices = own.concat(licensed.filter(v => !ownIds.has(v.id)));
+                updateFishVoicePickers();
+                if (!silent) showToast(`Loaded ${own.length} personal Fish voices`, 'success');
+            } catch (e) {
+                showToast(e.message, 'error');
+            } finally {
+                if (button) button.disabled = false;
+            }
+        };
+
+        window.cloneFishVoice = async (button) => {
+            const card = button.closest('.voice-card');
+            const path = card.querySelector('.ref-audio').value.trim();
+            if (!path) {
+                showToast('Choose a reference recording first', 'error');
+                return;
+            }
+            button.disabled = true;
+            try {
+                const voice = await API.post('/api/fish/clone', {
+                    path, text: card.querySelector('.ref-text').value
+                });
+                card.querySelector('.voice-select').value = voice.id;
+                window._fishVoices = [{...voice, source: 'own'}, ...(window._fishVoices || []).filter(v => v.id !== voice.id)];
+                const radio = card.querySelector('.voice-type[value="custom"]');
+                radio.checked = true;
+                toggleVoiceType(radio);
+                updateFishVoicePickers();
+                showToast(`Created Fish voice "${voice.name}"`, 'success');
+            } catch (e) {
+                showToast(e.message, 'error');
+            } finally {
+                button.disabled = false;
+            }
+        };
+
+        function setFishMatchError(message) {
+            const box = document.getElementById('fish-match-error');
+            const text = document.getElementById('fish-match-error-text');
+            if (!message) {
+                box.classList.add('d-none');
+                text.textContent = '';
+                return;
+            }
+            text.textContent = message;
+            box.classList.remove('d-none');
+            box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+
+        window.dismissFishMatchError = () => setFishMatchError('');
+
+        window.matchFishVoices = async () => {
+            const button = document.getElementById('btn-match-fish');
+            const list = document.getElementById('voices-list');
+            const pendingSave = _voiceSaveTimer !== null;
+            const buttonHtml = button.innerHTML;
+            let matched = false;
+            setFishMatchError('');
+            button.disabled = true;
+            button.innerHTML = '<i class="fas fa-spinner fa-spin me-1" aria-hidden="true"></i>Matching...';
+            list.inert = true;
+            try {
+                clearTimeout(_voiceSaveTimer);
+                _voiceSaveTimer = null;
+                if (_voiceSavePromise) await _voiceSavePromise;
+                const result = await API.post('/api/fish/match', {voices: collectVoiceConfig()});
+                matched = true;
+                await loadVoices();
+                showToast(`Matched ${result.matched} voices`, 'success');
+            } catch (e) {
+                setFishMatchError(e.message);
+            } finally {
+                if (pendingSave && !matched) debouncedSaveVoices();
+                list.inert = false;
+                button.disabled = false;
+                button.innerHTML = buttonHtml;
+            }
+        };
+
         async function loadVoices() {
             // Refresh voice caches so dropdowns are populated
             try {
@@ -1748,6 +2104,10 @@
                 return;
             }
             container.innerHTML = voices.map((v, i) => createVoiceCard(v, i)).join('');
+            if (document.getElementById('tts-mode').value === 'fish') {
+                if (window._fishVoices) updateFishVoicePickers();
+                else loadFishVoices(null, true);
+            }
 
             // If any voice has no saved config, save defaults immediately
             if (voices.some(v => !v.config || Object.keys(v.config).length === 0)) {
@@ -1809,25 +2169,49 @@
                 if (alias) {
                     config[name].alias_of = alias;
                 }
+                // Preserve the AI character assessment produced by Fish voice matching
+                if (type === 'custom') {
+                    try {
+                        const matchedTraits = JSON.parse(card.dataset.matchedTraits || 'null');
+                        if (matchedTraits) config[name].matched_traits = matchedTraits;
+                    } catch (e) { /* ignore malformed traits */ }
+                }
             });
             return config;
         }
 
+        window.saveFishSpeed = async (input) => {
+            const rawSpeed = input.value === '' ? 1 : Number(input.value);
+            const speed = Number.isFinite(rawSpeed) ? Math.max(0.5, Math.min(2, rawSpeed)) : 1;
+            input.value = speed;
+            try {
+                await API.post('/api/fish/speed', {speed});
+                showToast(`Speed of all Fish voices set to ${speed}`, 'success');
+            } catch (e) {
+                showToast(e.message, 'error');
+            }
+        };
+
         let _voiceSaveTimer = null;
+        let _voiceSavePromise = null;
         function debouncedSaveVoices() {
             const statusEl = document.getElementById('voice-save-status');
             statusEl.innerHTML = '<i class="fas fa-circle text-warning" style="font-size:0.5em;"></i> unsaved';
             clearTimeout(_voiceSaveTimer);
             _voiceSaveTimer = setTimeout(async () => {
+                _voiceSaveTimer = null;
                 const cards = document.querySelectorAll('.voice-card');
                 if (cards.length === 0) return;
                 try {
                     const config = collectVoiceConfig();
-                    await API.post('/api/save_voice_config', config);
+                    _voiceSavePromise = API.post('/api/save_voice_config', config);
+                    await _voiceSavePromise;
                     statusEl.innerHTML = '<i class="fas fa-check text-success me-1"></i>saved';
                     setTimeout(() => { statusEl.innerHTML = ''; }, 2000);
                 } catch (e) {
                     statusEl.innerHTML = '<i class="fas fa-times text-danger me-1"></i>save failed';
+                } finally {
+                    _voiceSavePromise = null;
                 }
             }, 800);
         }

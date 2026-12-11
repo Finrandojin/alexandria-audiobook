@@ -8,6 +8,18 @@ English | [中文](README_CN.md)
 
 Transform any book or novel into a fully-voiced audiobook using AI-powered script annotation and text-to-speech. Features a built-in Qwen3-TTS engine with batch processing and a browser-based editor for fine-tuning every line before final export.
 
+### Fish Audio cloud voices
+
+Select **Fish Audio** in TTS Settings, enter an API key, choose a model, and save the settings. In Voices, select an existing account or licensed library voice from the Fish voice list, or enter a voice ID directly. For a new clone, select **Voice Clone**, upload or select a reference recording, and use **Clone to Fish Audio**. The resulting private Fish voice is assigned to that speaker and remains in your Fish account for reuse.
+
+Use **Speed of all Fish Voices** at the top of the Voices tab to set one speed (`0.5` to `2.0`, default `1.0`) for every Fish voice, including speakers assigned later.
+
+To tag and match Fish voice clones, configure an audio-capable OpenAI-compatible chat model under **Fish Voice Analysis**. Creating a clone sends up to 30 seconds of the reference recording to this model and stores perceived voice characteristics locally in `fish_voice_metadata.json` next to the app configuration. These local tags are not stored in the Fish account.
+
+**Match with existing Fish voices** uses the configured text LLM and the script to assign distinct, analyzed personal Fish voices to every speaker. If there are too few analyzed voices or the model returns invalid assignments, existing assignments are not changed.
+
+Fish API usage may incur charges and requires API credit. Check Fish Audio's current terms, licensing, and attribution requirements before distributing generated audio.
+
 ## Example: [sample.mp3](https://github.com/user-attachments/files/25276110/sample.mp3)
 
 

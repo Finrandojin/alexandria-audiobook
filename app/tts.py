@@ -6,6 +6,7 @@ import shutil
 import numpy as np
 import soundfile as sf
 from pydub import AudioSegment
+from fish_tts import FishTTS
 
 DEFAULT_PAUSE_MS = 500  # Pause between different speakers
 SAME_SPEAKER_PAUSE_MS = 250  # Shorter pause for same speaker continuing
@@ -99,6 +100,7 @@ class TTSEngine:
         tts_config = config.get("tts", {})
         self._mode = tts_config.get("mode", "external")
         self._url = tts_config.get("url", "http://127.0.0.1:7860")
+        self._fish_tts = FishTTS({**tts_config.get("fish", {}), "language": tts_config.get("language", "")}) if self._mode == "fish" else None
         self._device = tts_config.get("device", "auto")
         self._compile_codec_enabled = tts_config.get("compile_codec", False)
 
@@ -720,6 +722,12 @@ class TTSEngine:
 
     def generate_voice(self, text, instruct_text, speaker, voice_config, output_path):
         """Generate audio using the appropriate method based on voice type config."""
+        if self._mode == "fish":
+            audio = self._fish_tts.generate_one(
+                {"index": 0, "speaker": speaker, "text": text, "instruct": instruct_text}, voice_config)
+            with open(output_path, "wb") as output:
+                output.write(audio)
+            return True
         voice_data = voice_config.get(speaker)
         if not voice_data:
             print(f"Warning: No voice configuration for '{speaker}'. Skipping.")
@@ -938,7 +946,8 @@ class TTSEngine:
 
     # ── Batch generation ─────────────────────────────────────────
 
-    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1):
+    def generate_batch(self, chunks, voice_config, output_dir, batch_seed=-1,
+                       progress_callback=None, result_callback=None):
         """Generate multiple audio files.
 
         Local mode: uses native list-based batch API for custom voices.
@@ -956,6 +965,26 @@ class TTSEngine:
         results = {"completed": [], "failed": []}
 
         if not chunks:
+            return results
+
+        if self._mode == "fish":
+            generated = self._fish_tts.generate_batch(
+                chunks, voice_config, batch_seed,
+                on_progress=progress_callback, on_result=result_callback)
+            for chunk in chunks:
+                index = chunk["index"]
+                audio, error = generated.get(index, (None, "Missing TTS result"))
+                if error:
+                    results["failed"].append((index, error))
+                elif result_callback is not None:
+                    results["completed"].append(index)
+                else:
+                    try:
+                        with open(os.path.join(output_dir, f"temp_batch_{index}.wav"), "wb") as output:
+                            output.write(audio)
+                        results["completed"].append(index)
+                    except OSError as exc:
+                        results["failed"].append((index, str(exc)))
             return results
 
         # Reset torch.compile state to prevent progressive slowdown
