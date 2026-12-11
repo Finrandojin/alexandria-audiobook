@@ -223,6 +223,9 @@ class GenerationConfig(BaseModel):
     presence_penalty: float = 0.0
     banned_tokens: List[str] = []
     merge_narrators: bool = False
+    # Reasoning models spend hidden reasoning tokens against max_tokens.
+    # "none" keeps the whole budget for the JSON answer; None = provider default.
+    reasoning_effort: Optional[str] = "none"
 
 class PromptConfig(BaseModel):
     system_prompt: Optional[str] = None
