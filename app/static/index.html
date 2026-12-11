@@ -460,7 +460,7 @@
                     <p>Voices are detected from the generated script. Changes are saved automatically.</p>
                     <div class="d-flex align-items-center gap-3 mb-2 flex-wrap">
                         <button class="btn btn-outline-primary" id="btn-gen-personas" onclick="generatePersonas()"><i class="fas fa-user-robot me-1"></i>Generate Personas</button>
-                        <button class="btn btn-outline-primary" id="btn-match-fish" onclick="matchFishVoices()" style="display:none;"><i class="fas fa-users me-1"></i>Match with Existing Voice Clones</button>
+                        <button class="btn btn-outline-primary" id="btn-match-fish" onclick="matchFishVoices()" style="display:none;"><i class="fas fa-users me-1"></i>Match with existing Fish voices</button>
                         <div class="input-group input-group-sm" id="fish-speed-group" style="width: 310px; display:none;">
                             <span class="input-group-text">Speed of all Fish Voices</span>
                             <input type="number" class="form-control" id="fish-speed" min="0.5" max="2" step="0.05" value="1" aria-label="Speed of all Fish voices" title="Applied to all Fish voices, including voices assigned later" onchange="saveFishSpeed(this)">
@@ -1677,6 +1677,8 @@
         // --- Voices Tab ---
         const AVAILABLE_VOICES = ["Aiden", "Dylan", "Eric", "Ono_anna", "Ryan", "Serena", "Sohee", "Uncle_fu", "Vivian"];
 
+        const FISH_UNUSED_GROUP_LABEL = 'My Fish voices \u2014 not used in this book yet';
+
         function fishVoicePicker() {
             return `<div class="input-group mt-2">
                 <select class="form-select fish-voice-picker" aria-label="Existing Fish Audio voice" onchange="selectFishVoice(this)">
@@ -1685,6 +1687,17 @@
                 <button type="button" class="btn btn-outline-secondary" onclick="previewFishVoice(this)" title="Preview Fish voice" aria-label="Preview Fish voice"><i class="fas fa-play"></i></button>
                 <button type="button" class="btn btn-outline-secondary" onclick="loadFishVoices(this)" title="Refresh Fish voices" aria-label="Refresh Fish voices"><i class="fas fa-rotate"></i></button>
             </div>`;
+        }
+
+        function usedFishVoiceIds() {
+            const used = new Set();
+            document.querySelectorAll('.voice-card').forEach(card => {
+                const type = card.querySelector('.voice-type:checked');
+                if (!type || type.value !== 'custom') return;
+                const input = card.querySelector('.voice-select');
+                if (input && input.value) used.add(input.value);
+            });
+            return used;
         }
 
         function highlightCharacterName(text, name) {
@@ -1896,23 +1909,31 @@
 
         function updateFishVoicePickers() {
             const voices = window._fishVoices || [];
-            const group = (source, label) => {
-                const options = voices.filter(v => v.source === source)
-                    .map(v => {
-                        const traits = v.traits;
-                        const description = traits ? ` (${[traits.gender, traits.age, ...traits.adjectives].join(', ')})` : '';
-                        return `<option value="${escapeHtml(v.id)}">${escapeHtml(v.name + description)}</option>`;
-                    }).join('');
+            const optionsFor = list => list.map(v => {
+                const traits = v.traits;
+                const description = traits ? ` (${[traits.gender, traits.age, ...traits.adjectives].join(', ')})` : '';
+                return `<option value="${escapeHtml(v.id)}">${escapeHtml(v.name + description)}</option>`;
+            }).join('');
+            const group = (label, list) => {
+                const options = optionsFor(list);
                 return options ? `<optgroup label="${label}">${options}</optgroup>` : '';
             };
+            const own = voices.filter(v => v.source === 'own');
+            const used = usedFishVoiceIds();
             const options = '<option value="">-- Select existing Fish voice --</option>' +
-                group('own', 'My Fish voices') + group('licensed', 'Licensed voices');
-            document.querySelectorAll('.fish-voice-picker').forEach(select => {
-                const card = select.closest('.voice-card');
-                const current = card.querySelector('.voice-type:checked').value === 'custom'
+                group(FISH_UNUSED_GROUP_LABEL, own.filter(v => !used.has(v.id))) +
+                group('My Fish voices', own) +
+                group('Licensed voices', voices.filter(v => v.source === 'licensed'));
+
+            document.querySelectorAll('.voice-card').forEach(card => {
+                if (!card.querySelector('.fish-voice-picker')) return;
+                const type = card.querySelector('.voice-type:checked');
+                const current = type && type.value === 'custom'
                     ? card.querySelector('.voice-select').value : '';
-                select.innerHTML = options;
-                select.value = voices.some(v => v.id === current) ? current : '';
+                card.querySelectorAll('.fish-voice-picker').forEach(select => {
+                    select.innerHTML = options;
+                    select.value = voices.some(v => v.id === current) ? current : '';
+                });
             });
         }
 

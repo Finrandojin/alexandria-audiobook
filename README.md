@@ -16,7 +16,7 @@ Use **Speed of all Fish Voices** at the top of the Voices tab to set one speed (
 
 To tag and match Fish voice clones, configure an audio-capable OpenAI-compatible chat model under **Fish Voice Analysis**. Creating a clone sends up to 30 seconds of the reference recording to this model and stores perceived voice characteristics locally in `fish_voice_metadata.json` next to the app configuration. These local tags are not stored in the Fish account.
 
-**Match with Existing Voice Clones** uses the configured text LLM and the script to assign distinct, analyzed personal Fish voices to every speaker. If there are too few analyzed voices or the model returns invalid assignments, existing assignments are not changed.
+**Match with existing Fish voices** uses the configured text LLM and the script to assign distinct, analyzed personal Fish voices to every speaker. If there are too few analyzed voices or the model returns invalid assignments, existing assignments are not changed.
 
 Fish API usage may incur charges and requires API credit. Check Fish Audio's current terms, licensing, and attribution requirements before distributing generated audio.
 
