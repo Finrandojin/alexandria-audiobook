@@ -8,7 +8,12 @@
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
     <style>
         body { background-color: #f8f9fa; }
-        .container-wide { max-width: 85%; margin-left: auto; margin-right: auto; padding-left: 12px; padding-right: 12px; }
+        /* width:100% is needed because the navbar container is a flex item and would otherwise shrink-wrap */
+        .container-wide { width: 100%; max-width: 96%; margin-left: auto; margin-right: auto; padding-left: 8px; padding-right: 8px; }
+        /* Align the navbar content with the page content instead of adding Bootstrap's horizontal padding */
+        .navbar { padding: 0.25rem 0; }
+        /* Give the title row some breathing room above the step navigation */
+        @media (min-width: 992px) { #navbarNav { margin-top: 0.375rem; } }
         .nav-link { cursor: pointer; }
         .log-window {
             background-color: #1e1e1e;
@@ -35,6 +40,8 @@
         }
         .step-active { background-color: #0d6efd; color: white; }
         .voice-card { border-left: 4px solid #0d6efd; }
+        /* Alias selects only need the width of their longest option, not the full column */
+        .alias-select, #design-alias-select { width: auto; max-width: 100%; }
         /* Editor row expand/collapse */
         .chunk-action-btn {
             border: none;
@@ -59,8 +66,8 @@
     </style>
 </head>
 <body>
-    <nav class="navbar navbar-expand-lg navbar-dark bg-dark mb-4">
-        <div class="container">
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark mb-3">
+        <div class="container-wide">
             <a class="navbar-brand" href="#"><i class="fas fa-book-open me-2"></i>Alexandria</a>
             <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav">
                 <span class="navbar-toggler-icon"></span>
@@ -72,13 +79,13 @@
                     <li class="nav-item"><a class="nav-link nav-pipeline" data-tab="voices">3. Voices</a></li>
                     <li class="nav-item"><a class="nav-link nav-pipeline" data-tab="editor">4. Editor</a></li>
                     <li class="nav-item"><a class="nav-link nav-pipeline" data-tab="audio">5. Result</a></li>
-                    <li class="nav-item ms-3 border-start border-secondary ps-3"><a class="nav-link nav-advanced" data-tab="designer">Designer</a></li>
+                </ul>
+                <ul class="navbar-nav ms-auto align-items-center">
+                    <li class="nav-item"><a class="nav-link nav-advanced" data-tab="designer">Designer</a></li>
                     <li class="nav-item" id="nav-preparer" style="display:none;"><a class="nav-link nav-advanced" data-tab="preparer">Preparer</a></li>
                     <li class="nav-item"><a class="nav-link nav-advanced" data-tab="dataset-builder">Dataset</a></li>
                     <li class="nav-item"><a class="nav-link nav-advanced" data-tab="training">Training</a></li>
-                </ul>
-                <ul class="navbar-nav ms-auto align-items-center">
-                    <li class="nav-item small d-flex align-items-center" title="System Status">
+                    <li class="nav-item small d-flex align-items-center ms-3" title="System Status">
                         <span id="sys-gpu" class="text-light d-flex align-items-center me-3"><i class="fas fa-microchip me-1 text-secondary"></i><span id="sys-gpu-val" style="font-family: monospace;">N/A</span></span>
                         <span id="sys-disk" class="text-light d-flex align-items-center"><i class="fas fa-hdd me-1 text-secondary"></i><span id="sys-disk-val" style="font-family: monospace;">N/A</span></span>
                     </li>
@@ -1576,7 +1583,7 @@
                 <div class="card voice-card mb-3" data-voice="${escapeHtml(voice.name)}">
                     <div class="card-body">
                         <div class="row">
-                            <div class="col-md-3">
+                            <div class="col-12 col-md-auto">
                                 <h5 class="card-title">${escapeHtml(voice.name)} ${config.alias_of ? `<span class="badge bg-info ms-2" title="Alias of ${escapeHtml(config.alias_of)}">${escapeHtml(config.alias_of)}</span>` : ''}</h5>
                                 <div class="form-text small text-muted mt-1">Alias of:</div>
                                 <select class="form-select form-select-sm alias-select mt-1">
@@ -1587,7 +1594,7 @@
                                     })()}
                                 </select>
                             </div>
-                            <div class="col-md-9">
+                            <div class="col">
                                 <div class="mb-2">
                                     <div class="form-check form-check-inline">
                                         <input class="form-check-input voice-type" type="radio" name="type_${index}" value="custom" ${voiceType === 'custom' ? 'checked' : ''} onchange="toggleVoiceType(this)">
