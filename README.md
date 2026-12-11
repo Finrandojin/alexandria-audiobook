@@ -19,6 +19,7 @@ Transform any book or novel into a fully-voiced audiobook using AI-powered scrip
 
 ### AI-Powered Pipeline
 - **Local & Cloud LLM Support** - Use any OpenAI-compatible API (LM Studio, Ollama, OpenAI, etc.)
+- **EPUB Chapter Selection** - Pick which EPUB chapters to generate, with chapter names, character counts, and estimated narration time
 - **Automatic Script Annotation** - LLM parses text into JSON with speakers, dialogue, and TTS instruct directions
 - **LLM Script Review** - Optional second LLM pass that fixes common annotation errors: strips attribution tags from dialogue, splits misattributed narration/dialogue, merges over-split narrator entries, and validates instruct fields
 - **Persona Generation** - LLM analyzes the script to create voice descriptions for each character, then generates reference audio via VoiceDesign and assigns clone voices automatically — one click to go from script to fully-voiced cast
@@ -191,7 +192,8 @@ Configure your LLM connection and TTS engine. At minimum you need:
 
 **Step 2 — Script**
 - Select your book file (.txt, .md, or .epub) using the file picker — it uploads automatically
-- Click **Generate Annotated Script** — this sends the book to your LLM to split it into annotated chunks with speaker labels and voice directions
+- For EPUBs, a chapter list appears with each chapter's name, character count, and estimated narration time. Uncheck chapters to limit both script and audio generation to the selected chapters
+- Click **Generate Annotated Script** — this sends the selected text to your LLM to split it into annotated chunks with speaker labels and voice directions
 - *(Optional)* Click **Review Script** if the generated script has issues — this runs a second LLM pass to fix speaker misattributions or formatting problems
 - You can save the script for later use with the Save feature below
 
@@ -246,7 +248,7 @@ Configure connections to your LLM and TTS engine.
 - **Prompt Customization** - System and user prompts used for script generation. Defaults are loaded from `default_prompts.txt` and can be customized per-session in the UI. Click "Reset to Defaults" to reload the file-based defaults (picks up edits without restarting the app)
 
 ### Script Tab
-Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB files are automatically converted to plain text on upload. The LLM converts your book into a structured JSON format with:
+Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB files are automatically converted to plain text on upload, and their chapters are detected from the book's table of contents and headings. The chapter selector shows each chapter's name, character count, and approximate narration time (based on 155 words per minute), so you can generate only the chapters you need. The LLM converts your book into a structured JSON format with:
 - Speaker identification (NARRATOR vs character names)
 - Dialogue text with natural vocalizations (written as pronounceable text, not tags)
 - Style directions for TTS delivery
@@ -520,8 +522,16 @@ curl -X POST http://127.0.0.1:4200/api/config \
 curl -X POST http://127.0.0.1:4200/api/upload \
   -F "file=@mybook.epub"
 
+# List detected EPUB chapters (name, characters, estimated duration)
+curl http://127.0.0.1:4200/api/chapters
+
 # Generate script (returns task ID)
 curl -X POST http://127.0.0.1:4200/api/generate_script
+
+# Generate only selected chapters by index
+curl -X POST http://127.0.0.1:4200/api/generate_script \
+  -H "Content-Type: application/json" \
+  -d '{"chapters": [0, 2, 3]}'
 
 # Check status
 curl http://127.0.0.1:4200/api/status/script_generation
