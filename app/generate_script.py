@@ -230,7 +230,7 @@ def split_into_chunks(text, max_size=3000):
 
     return chunks
 
-def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None, max_retries=2, system_prompt=None, user_prompt_template=None, max_tokens=4096, temperature=0.6, top_p=0.8, top_k=0, min_p=0, presence_penalty=0.0, banned_tokens=None):
+def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_entries=None, max_retries=2, system_prompt=None, user_prompt_template=None, max_tokens=4096, temperature=0.6, top_p=0.8, top_k=0, min_p=0, presence_penalty=0.0, banned_tokens=None, _splits_left=3):
     """Process a text chunk and return JSON script entries"""
     # Use provided prompts or fall back to defaults
     sys_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
@@ -285,7 +285,7 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
             )
 
             choice = response.choices[0]
-            text = choice.message.content.strip()
+            text = (choice.message.content or "").strip()
             finish_reason = choice.finish_reason
             usage = getattr(response, 'usage', None)
 
@@ -307,14 +307,39 @@ def process_chunk(client, model_name, chunk, chunk_num, total_chunks, previous_e
                 print(f" | tokens: prompt={getattr(usage, 'prompt_tokens', '?')} completion={getattr(usage, 'completion_tokens', '?')}", end="")
             print()
 
-            if finish_reason == "length":
-                print(f"  WARNING: Response was truncated (hit max_tokens={max_tokens}). Consider increasing max_tokens.")
-
         except Exception as e:
             print(f"Error calling LLM API (attempt {attempt + 1}): {e}")
             if attempt < max_retries:
                 continue
             return []
+
+        if finish_reason == "length":
+            # A valid JSON prefix can still omit the end of the source text.
+            if not _splits_left or len(chunk.strip()) < 2:
+                raise RuntimeError(f"Chunk {chunk_num} still truncated. Increase max_tokens or reduce chunk size.")
+
+            middle = len(chunk) // 2
+            # Prefer a nearby word boundary, but also handle text without spaces.
+            boundaries = (i for i in range(max(1, middle // 2), middle + middle // 2 + 1)
+                          if chunk[i - 1].isspace())
+            cut = min(boundaries, key=lambda i: abs(i - middle), default=middle)
+            print(f"Chunk {chunk_num} hit max_tokens={max_tokens}. Retrying in two parts.")
+            entries = []
+            for part in (chunk[:cut], chunk[cut:]):
+                if not part.strip():
+                    continue
+                result = process_chunk(
+                    client, model_name, part, chunk_num, total_chunks,
+                    previous_entries=(previous_entries or []) + entries,
+                    max_retries=max_retries, system_prompt=sys_prompt, user_prompt_template=usr_template,
+                    max_tokens=max_tokens, temperature=temperature, top_p=top_p, top_k=top_k,
+                    min_p=min_p, presence_penalty=presence_penalty, banned_tokens=banned_tokens,
+                    _splits_left=_splits_left - 1,
+                )
+                if not result:
+                    raise RuntimeError(f"Failed to generate part of chunk {chunk_num}")
+                entries.extend(result)
+            return entries
 
         # Clean and extract JSON from response
         json_text = clean_json_string(text)
