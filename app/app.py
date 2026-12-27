@@ -637,6 +637,28 @@ def _chapter_source_from_state(state):
     return source, chapters
 
 
+def _epub_chapters_from_state(state):
+    """Return chapter definitions (title + heading) from the loaded EPUB.
+
+    Each entry describes one EPUB chapter so the M4B export can reproduce the
+    book's own chapter structure instead of splitting on arbitrary boundaries.
+    """
+    _source, chapters = _chapter_source_from_state(state)
+    result = []
+    for index, chapter in enumerate(chapters):
+        text = chapter.get("text") or ""
+        heading = text.split("\n\n", 1)[0].strip()
+        # Only a short, non-sentence heading is useful as an anchor; long prose
+        # openings are ignored and the chapter title is matched instead.
+        if len(heading) > 100 or heading.endswith((".", "!", "?", "…")):
+            heading = ""
+        result.append({
+            "title": chapter.get("title") or f"Chapter {index + 1}",
+            "heading": heading,
+        })
+    return result
+
+
 def _selected_chapters_text(state, indices):
     """Build a text file containing only the selected EPUB chapters."""
     source, chapters = _chapter_source_from_state(state)
@@ -966,9 +988,11 @@ async def get_audiobook(title: str = "", author: str = "", download: bool = Fals
     filename = "audiobook.mp3"
     if download:
         book = _current_book_metadata()
+        state = _read_json(os.path.join(ROOT_DIR, "state.json"), {})
         filename = project_manager.audiobook_output_filename(
             {"title": title.strip() or book["title"],
-             "author": author.strip() or book["author"]}, "mp3")
+             "author": author.strip() or book["author"]}, "mp3",
+            epub_chapters=_epub_chapters_from_state(state))
     return FileResponse(AUDIOBOOK_PATH, filename=filename, media_type="audio/mpeg")
 
 # --- Chunk Management Endpoints ---
@@ -1126,7 +1150,13 @@ async def merge_m4b_endpoint(request: M4bExportRequest, background_tasks: Backgr
                 "description": request.description,
                 "cover_path": os.path.join(ROOT_DIR, "m4b_cover.jpg") if os.path.exists(os.path.join(ROOT_DIR, "m4b_cover.jpg")) else "",
             }
-            success, msg = project_manager.merge_m4b(per_chunk_chapters=request.per_chunk_chapters, metadata=meta)
+            state = _read_json(os.path.join(ROOT_DIR, "state.json"), {})
+            epub_chapters = _epub_chapters_from_state(state)
+            success, msg = project_manager.merge_m4b(
+                per_chunk_chapters=request.per_chunk_chapters,
+                metadata=meta,
+                epub_chapters=epub_chapters,
+            )
             if success:
                 process_state["m4b_export"]["filename"] = msg
                 process_state["m4b_export"]["logs"].append(f"Export complete: {msg}")
