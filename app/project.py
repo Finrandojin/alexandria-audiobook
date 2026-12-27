@@ -87,6 +87,24 @@ def group_into_chunks(script_entries, max_chars=MAX_CHUNK_CHARS):
 
     return chunks
 
+def _heading_regex(heading):
+    r"""Build a regex matching a chapter heading that starts a line.
+
+    Word tokens are joined with ``[\s\W]+`` so that punctuation and line
+    breaks between them are tolerated (``5\nDie Arroganz`` also matches
+    ``5: Die Arroganz``). The heading must begin at the start of a line so that
+    in-sentence mentions such as "in Kapitel 5, „Die Arroganz loslassen“" are
+    not mistaken for the chapter heading.
+
+    Returns ``None`` when no usable tokens are found.
+    """
+    tokens = re.findall(r"\w+", (heading or "").lower(), flags=re.UNICODE)
+    if not tokens:
+        return None
+    body = r"[\s\W]+".join(re.escape(token) for token in tokens)
+    return re.compile(r"(?:^|\n)\s*" + body + r"\b", re.IGNORECASE | re.UNICODE)
+
+
 logger = logging.getLogger(__name__)
 
 class ProjectManager:
@@ -538,19 +556,195 @@ class ProjectManager:
 
         return True, zip_path
 
-    def merge_m4b(self, per_chunk_chapters=False, metadata=None):
+    @staticmethod
+    def _sanitize_output_name(name, max_bytes=180):
+        """Make a human-readable filename component (keeps spaces and case)."""
+        name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', ' ', name or "")
+        name = re.sub(r"\s+", " ", name).strip(" .")
+        while len(name.encode("utf-8")) > max_bytes:
+            name = name[:-1].rstrip(" .")
+        return name
+
+    def _output_filename(self, metadata, chapter_titles=None, extension="m4b"):
+        """Build an audiobook filename: "Author - Title[ - Chapters].<ext>"."""
+        author = (metadata.get("author") or "").strip()
+        title = (metadata.get("title") or "").strip()
+
+        parts = [part for part in (author, title) if part]
+        base = self._sanitize_output_name(" - ".join(parts), max_bytes=120) or "Audiobook"
+
+        if chapter_titles:
+            chapters = ", ".join(
+                self._sanitize_output_name(chapter, max_bytes=40) for chapter in chapter_titles
+            )
+            chapters = self._sanitize_output_name(chapters, max_bytes=95)
+            if chapters:
+                base = self._sanitize_output_name(f"{base} - {chapters}", max_bytes=220)
+
+        return f"{base}.{extension.lstrip('.')}"
+
+    def _m4b_output_filename(self, metadata, chapter_titles=None):
+        return self._output_filename(metadata, chapter_titles, "m4b")
+
+    def audiobook_output_filename(self, metadata, extension, epub_chapters=None):
+        """Build the download filename for an already merged audiobook."""
+        chapter_titles = self._partial_export_chapters(self.load_chunks(), epub_chapters)
+        return self._output_filename(metadata, chapter_titles, extension)
+
+    def _chunk_has_audio(self, chunk):
+        path = chunk.get("audio_path")
+        return bool(path) and os.path.exists(os.path.join(self.root_dir, path))
+
+    def _partial_export_chapters(self, all_chunks, epub_chapters=None):
+        """Chapter names covered by a partially rendered export.
+
+        Returns an empty list when every chunk has audio (complete book) or when
+        no chapter boundaries could be detected.
+        """
+        rendered = [self._chunk_has_audio(chunk) for chunk in all_chunks]
+        if not rendered or all(rendered):
+            return []
+
+        if epub_chapters:
+            groups = self._epub_chapter_groups(all_chunks, epub_chapters)
+        else:
+            groups = self._chapter_groups(all_chunks)
+        if not groups:
+            return []
+
+        return [
+            title for title, start, end in groups
+            if any(rendered[start:end + 1])
+        ]
+
+    def _epub_chapter_groups(self, chunks, epub_chapters):
+        """Group chunks into EPUB chapters: (title, start_index, end_index).
+
+        Each chapter is located by matching its heading (falling back to its
+        title) so the audiobook follows the book's own structure rather than
+        arbitrary chunk boundaries.
+        """
+        starts = self._epub_chapter_starts(chunks, epub_chapters)
+        if not starts:
+            return []
+
+        groups = []
+        if starts[0][1] > 0:
+            groups.append(("Introduction", 0, starts[0][1] - 1))
+
+        for position, (title, index) in enumerate(starts):
+            end = (starts[position + 1][1] - 1
+                   if position + 1 < len(starts)
+                   else len(chunks) - 1)
+            groups.append((title, index, end))
+
+        return groups
+
+    def _epub_chapter_starts(self, chunks, epub_chapters):
+        """Locate the first chunk belonging to each EPUB chapter.
+
+        Returns ``(title, chunk_index)`` pairs in book order. Chapters whose
+        heading cannot be found (e.g. not rendered yet) are skipped. Search
+        resumes right after the previous heading, so several chapter headings
+        inside the same chunk are still all found.
+        """
+        found = []
+        cursor_index = 0
+        cursor_pos = 0
+        for position, chapter in enumerate(epub_chapters):
+            regexes = []
+            for field in ("heading", "title"):
+                regex = _heading_regex(chapter.get(field))
+                if regex:
+                    regexes.append(regex)
+            if not regexes:
+                continue
+
+            index = None
+            match_pos = 0
+            candidate = cursor_index
+            while candidate < len(chunks):
+                text = chunks[candidate].get("text", "")
+                offset = cursor_pos if candidate == cursor_index else 0
+                best = None
+                for regex in regexes:
+                    match = regex.search(text, offset)
+                    if match and (best is None or match.start() < best.start()):
+                        best = match
+                if best is not None:
+                    index, match_pos = candidate, best.start()
+                    break
+                candidate += 1
+            if index is None:
+                continue
+
+            title = (chapter.get("title") or f"Chapter {position + 1}").strip()
+            found.append((title, index, match_pos))
+            cursor_index, cursor_pos = index, match_pos + 1
+
+        # Keep starts strictly increasing so no chapter becomes empty/zero-length
+        # when two headings share a chunk.
+        starts = []
+        for title, index, _match_pos in found:
+            if starts and index <= starts[-1][1]:
+                index = starts[-1][1] + 1
+            if 0 <= index < len(chunks):
+                starts.append((title, index))
+
+        return starts
+
+    def _chapter_groups(self, chunks):
+        """Group chunks into (title, start_index, end_index) using heading detection."""
+        heading_indices = [
+            index for index, chunk in enumerate(chunks)
+            if self._is_heading(chunk.get("text", ""))
+        ]
+        if not heading_indices:
+            return []
+
+        groups = []
+        if heading_indices[0] > 0:
+            groups.append(("Introduction", 0, heading_indices[0] - 1))
+
+        for position, heading_index in enumerate(heading_indices):
+            title = (chunks[heading_index].get("text") or "").strip()
+            if len(title) > 120:
+                title = title[:117] + "..."
+            end = (heading_indices[position + 1] - 1
+                   if position + 1 < len(heading_indices)
+                   else len(chunks) - 1)
+            groups.append((title, heading_index, end))
+
+        return groups
+
+    @classmethod
+    def _is_heading(cls, text):
+        """True when the text looks like a chapter/section heading."""
+        text = (text or "").strip()
+        if not text:
+            return False
+        if cls._HEADING_RE.match(text):
+            return True
+        return len(text) < 80 and '"' not in text and bool(cls._HEADING_RE.search(text))
+
+    def merge_m4b(self, per_chunk_chapters=False, metadata=None, epub_chapters=None):
         """Merge audio chunks into an M4B audiobook with chapter markers.
 
         Args:
             per_chunk_chapters: If True, each chunk is a chapter. If False,
-                detect chapter headings and group chunks into sections.
+                chapters come from the EPUB structure when available, otherwise
+                detected chapter headings are grouped into sections.
             metadata: Optional dict with keys: title, author, narrator, year,
                 description, cover_path (absolute path to cover image).
+            epub_chapters: Optional list of dicts with ``title`` and ``heading``
+                keys describing the book's own chapters.
 
         Returns:
-            tuple: (success: bool, message: str)
+            tuple: (success: bool, message: str) where message is the filename
+            on success and an error message on failure.
         """
         metadata = metadata or {}
+        all_chunks = self.load_chunks()
         chunks_with_audio = self._load_chunks_with_audio()
         if not chunks_with_audio:
             return False, "No audio segments found"
@@ -563,7 +757,7 @@ class ProjectManager:
             return False, "No audio segments found"
 
         # Phase 2 — Build chapters
-        chapters = self._build_m4b_chapters(timeline, per_chunk_chapters)
+        chapters = self._build_m4b_chapters(timeline, per_chunk_chapters, epub_chapters)
         print(f"  M4B: {len(chapters)} chapters")
 
         # Phase 3 — Combine audio and export to temp WAV
@@ -576,7 +770,12 @@ class ProjectManager:
 
         temp_wav = os.path.join(self.root_dir, "temp_m4b_combined.wav")
         meta_path = os.path.join(self.root_dir, "temp_m4b_meta.txt")
-        output_path = os.path.join(self.root_dir, "audiobook.m4b")
+        chapter_titles = self._partial_export_chapters(all_chunks, epub_chapters)
+        output_filename = self._m4b_output_filename(metadata, chapter_titles)
+        output_path = os.path.join(self.root_dir, output_filename)
+        if chapter_titles:
+            print(f"  M4B: partial export ({len(chunks_with_audio)}/{len(all_chunks)} chunks), "
+                  f"chapters: {', '.join(chapter_titles)}")
 
         try:
             final_audio.export(temp_wav, format="wav")
@@ -634,7 +833,7 @@ class ProjectManager:
                     except OSError:
                         pass
 
-        return True, "audiobook.m4b"
+        return True, output_filename
 
     @staticmethod
     def _escape_ffmeta(text):
@@ -652,7 +851,7 @@ class ProjectManager:
         re.IGNORECASE
     )
 
-    def _build_m4b_chapters(self, timeline, per_chunk_chapters):
+    def _build_m4b_chapters(self, timeline, per_chunk_chapters, epub_chapters=None):
         """Build chapter list from timeline entries.
 
         Returns:
@@ -667,20 +866,25 @@ class ProjectManager:
                 chapters.append((title, start_ms, end_ms))
             return chapters
 
-        # Smart grouping: detect chapter headings
-        heading_indices = []
-        for i, (chunk, segment, start_ms) in enumerate(timeline):
-            text = chunk.get("text", "").strip()
-            # Short structural text (likely a heading) or starts with heading keyword
-            if self._HEADING_RE.match(text):
-                heading_indices.append(i)
-            elif len(text) < 80 and '"' not in text and text and self._HEADING_RE.search(text):
-                heading_indices.append(i)
+        # Prefer the book's own structure when the EPUB chapters are known
+        if epub_chapters:
+            chapters = self._build_epub_chapters(timeline, epub_chapters)
+            if chapters:
+                print(f"  M4B: using {len(chapters)} EPUB chapters")
+                return chapters
 
-        # If no headings detected, fall back to per-chunk
+        # Fallback: detect chapter headings in the script
+        heading_indices = [
+            index for index, (chunk, _segment, _start) in enumerate(timeline)
+            if self._is_heading(chunk.get("text", ""))
+        ]
+
+        # Without the per-chunk option there is nothing finer to split on, so
+        # export the whole audiobook as a single chapter.
         if not heading_indices:
-            print("  M4B: No chapter headings detected, falling back to per-chunk chapters")
-            return self._build_m4b_chapters(timeline, per_chunk_chapters=True)
+            print("  M4B: No chapter boundaries detected, exporting as a single chapter")
+            last = timeline[-1]
+            return [("Audiobook", timeline[0][2], last[2] + len(last[1]))]
 
         chapters = []
 
@@ -710,6 +914,20 @@ class ProjectManager:
             end_ms = timeline[last_in_group][2] + len(timeline[last_in_group][1])
             chapters.append((title, start_ms, end_ms))
 
+        return chapters
+
+    def _build_epub_chapters(self, timeline, epub_chapters):
+        """Build timed chapter markers from the EPUB chapter list."""
+        chunks = [entry[0] for entry in timeline]
+        groups = self._epub_chapter_groups(chunks, epub_chapters)
+        if not groups:
+            return []
+
+        chapters = []
+        for title, start_index, end_index in groups:
+            start_ms = timeline[start_index][2]
+            end_ms = timeline[end_index][2] + len(timeline[end_index][1])
+            chapters.append((title, start_ms, end_ms))
         return chapters
 
     def generate_chunks_parallel(self, indices, max_workers=2, progress_callback=None,

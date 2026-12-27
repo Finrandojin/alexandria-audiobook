@@ -19,6 +19,7 @@ Transform any book or novel into a fully-voiced audiobook using AI-powered scrip
 
 ### AI-Powered Pipeline
 - **Local & Cloud LLM Support** - Use any OpenAI-compatible API (LM Studio, Ollama, OpenAI, etc.)
+- **EPUB Chapter Selection** - Pick which EPUB chapters to generate, with chapter names, character counts, and estimated narration time
 - **Automatic Script Annotation** - LLM parses text into JSON with speakers, dialogue, and TTS instruct directions
 - **LLM Script Review** - Optional second LLM pass that fixes common annotation errors: strips attribution tags from dialogue, splits misattributed narration/dialogue, merges over-split narrator entries, and validates instruct fields
 - **Persona Generation** - LLM analyzes the script to create voice descriptions for each character, then generates reference audio via VoiceDesign and assigns clone voices automatically — one click to go from script to fully-voiced cast
@@ -54,7 +55,7 @@ Transform any book or novel into a fully-voiced audiobook using AI-powered scrip
 - **Combined Audiobook** - Single MP3 with all voices and natural pauses
 - **Individual Voicelines** - Separate MP3 per line for DAW editing (Audacity, etc.)
 - **Audacity Export** - One-click zip with per-speaker WAV tracks, LOF project file, and labels for automatic multi-track import into Audacity
-- **M4B Audiobook** - Chaptered M4B (AAC) with per-chunk or auto-detected chapter markers for audiobook players (Audiobookshelf, Apple Books, VLC, etc.)
+- **M4B Audiobook** - Chaptered M4B (AAC) whose chapters follow the EPUB structure (or detected headings, or per-chunk when toggled) for audiobook players (Audiobookshelf, Apple Books, VLC, etc.)
 
 ## Requirements
 
@@ -191,7 +192,8 @@ Configure your LLM connection and TTS engine. At minimum you need:
 
 **Step 2 — Script**
 - Select your book file (.txt, .md, or .epub) using the file picker — it uploads automatically
-- Click **Generate Annotated Script** — this sends the book to your LLM to split it into annotated chunks with speaker labels and voice directions
+- For EPUBs, a chapter list appears with each chapter's name, character count, and estimated narration time. Uncheck chapters to limit both script and audio generation to the selected chapters
+- Click **Generate Annotated Script** — this sends the selected text to your LLM to split it into annotated chunks with speaker labels and voice directions
 - *(Optional)* Click **Review Script** if the generated script has issues — this runs a second LLM pass to fix speaker misattributions or formatting problems
 - You can save the script for later use with the Save feature below
 
@@ -246,7 +248,7 @@ Configure connections to your LLM and TTS engine.
 - **Prompt Customization** - System and user prompts used for script generation. Defaults are loaded from `default_prompts.txt` and can be customized per-session in the UI. Click "Reset to Defaults" to reload the file-based defaults (picks up edits without restarting the app)
 
 ### Script Tab
-Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB files are automatically converted to plain text on upload. The LLM converts your book into a structured JSON format with:
+Upload a text file (.txt, .md, or .epub) and generate the annotated script. EPUB files are automatically converted to plain text on upload, and their chapters are detected from the book's table of contents and headings. The chapter selector shows each chapter's name, character count, and approximate narration time (based on 155 words per minute), so you can generate only the chapters you need. The LLM converts your book into a structured JSON format with:
 - Speaker identification (NARRATOR vs character names)
 - Dialogue text with natural vocalizations (written as pronounceable text, not tags)
 - Style directions for TTS delivery
@@ -369,7 +371,7 @@ High-speed rendering that sends multiple lines to the TTS engine in a single bat
 Download your completed audiobook as MP3, export as **M4B** with chapter markers for audiobook players, or click **Export to Audacity** for per-speaker WAV tracks.
 
 - **Download MP3** - Standard merged audiobook
-- **Export M4B** - AAC audiobook with chapter markers. By default, chapters are auto-detected from headings in the script (e.g. "Chapter 1", "Prologue"). Toggle **Per-chunk chapters** for fine-grained navigation where every line becomes a chapter.
+- **Export M4B** - AAC audiobook with chapter markers. When the book was uploaded as an EPUB, each EPUB chapter becomes one chapter in the audiobook. Otherwise chapters are auto-detected from headings in the script (e.g. "Chapter 1", "Prologue"); if none are found the whole audiobook is exported as a single chapter. Toggle **Per-chunk chapters** for fine-grained navigation where every line becomes a chapter.
 - **Export to Audacity** - Zip with per-speaker WAV tracks. Unzip and open `project.lof` in Audacity to load all tracks, then import `labels.txt` via File > Import > Labels for chunk annotations.
 
 > **Note:** Some Linux audiobook players (e.g. Cozy) have limited M4B support and may not detect the file. The M4B output has been tested with VLC, Haruna, and Audiobookshelf.
@@ -447,7 +449,8 @@ Vocalizations are written as real pronounceable text that the TTS speaks directl
 ## Output Files
 
 **Final Audiobook:**
-- `cloned_audiobook.mp3` - Combined audiobook with natural pauses
+- `cloned_audiobook.mp3` - Combined audiobook with natural pauses (downloaded as `<Author> - <Book Title>.mp3`; partial renders append the covered chapters)
+- Author and title are detected automatically from EPUB metadata or a `Title - Author` upload filename. The M4B fields can still be used to override them.
 
 **Individual Voicelines (for DAW editing):**
 ```
@@ -477,8 +480,9 @@ audacity_export.zip
 Each WAV track is padded to the same total duration with silence where other speakers are talking. Playing all tracks simultaneously sounds identical to the merged MP3.
 
 **M4B Audiobook (chaptered):**
-- `audiobook.m4b` - AAC audiobook with embedded chapter markers
-- Chapters auto-detected from script headings, or per-chunk when toggled
+- `<Author> - <Book Title>.m4b` - AAC audiobook with embedded chapter markers
+- When only part of the book has been rendered, the covered chapters are appended to the filename: `<Author> - <Book Title> - <Chapter 1>, <Chapter 2>.m4b`
+- Chapters taken from the EPUB structure when available, otherwise auto-detected from script headings, or per-chunk when toggled
 - Compatible with Audiobookshelf, Apple Books, VLC, Haruna, and most audiobook players
 
 ## API Reference
@@ -520,8 +524,16 @@ curl -X POST http://127.0.0.1:4200/api/config \
 curl -X POST http://127.0.0.1:4200/api/upload \
   -F "file=@mybook.epub"
 
+# List detected EPUB chapters (name, characters, estimated duration)
+curl http://127.0.0.1:4200/api/chapters
+
 # Generate script (returns task ID)
 curl -X POST http://127.0.0.1:4200/api/generate_script
+
+# Generate only selected chapters by index
+curl -X POST http://127.0.0.1:4200/api/generate_script \
+  -H "Content-Type: application/json" \
+  -d '{"chapters": [0, 2, 3]}'
 
 # Check status
 curl http://127.0.0.1:4200/api/status/script_generation
