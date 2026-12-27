@@ -945,7 +945,7 @@
                             <source src="" type="audio/mpeg">
                             Your browser does not support the audio element.
                         </audio>
-                        <a id="download-link" href="#" class="btn btn-outline-dark mt-3" download="audiobook.mp3">
+                        <a id="download-link" href="#" class="btn btn-outline-dark mt-3" onclick="prepareMp3Download(this)">
                             <i class="fas fa-download me-2"></i>Download MP3
                         </a>
                         <button class="btn btn-outline-primary mt-3 ms-2" onclick="exportAudacity()">
@@ -1167,6 +1167,18 @@
             document.getElementById('tts-local-options').style.display = mode === 'local' ? '' : 'none';
         }
 
+        function applyBookMetadata(metadata, overwrite = false) {
+            if (!metadata) return;
+            const fields = [
+                ['m4b-title', metadata.title],
+                ['m4b-author', metadata.author]
+            ];
+            fields.forEach(([id, value]) => {
+                const input = document.getElementById(id);
+                if (input && (overwrite || !input.value)) input.value = value || '';
+            });
+        }
+
         async function loadConfig() {
             document.getElementById('chunk-size').value = 3000;
             document.getElementById('max-tokens').value = 4096;
@@ -1288,6 +1300,9 @@
                     document.getElementById('upload-status').innerHTML =
                         `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${config.current_file}</span>`;
                 }
+
+                // Auto-fill book metadata detected from the uploaded file
+                applyBookMetadata(config.book_metadata);
             } catch (e) {
                 console.error("Failed to load config", e);
             }
@@ -1409,6 +1424,7 @@
             statusEl.innerHTML = '<span class="text-info"><i class="fas fa-spinner fa-spin me-1"></i>Loading file...</span>';
             try {
                 const res = await API.upload(fileInput.files[0]);
+                applyBookMetadata(res.book_metadata, true);
                 statusEl.innerHTML = `<span class="text-success"><i class="fas fa-check me-1"></i>Loaded: ${escapeHtml(res.filename)}</span>`;
             } catch (e) {
                 statusEl.innerHTML = `<span class="text-danger"><i class="fas fa-times me-1"></i>Failed to load file: ${escapeHtml(e.message)}</span>`;
@@ -2569,6 +2585,27 @@
             }
         });
 
+        window.prepareMp3Download = (link) => {
+            const params = new URLSearchParams({
+                t: Date.now().toString(),
+                download: '1',
+                title: document.getElementById('m4b-title').value.trim(),
+                author: document.getElementById('m4b-author').value.trim()
+            });
+            link.href = `/api/audiobook?${params.toString()}`;
+        };
+
+        ['m4b-title', 'm4b-author'].forEach((id) => {
+            const input = document.getElementById(id);
+            if (!input) return;
+            input.addEventListener('input', () => {
+                const link = document.getElementById('download-link');
+                if (link && link.getAttribute('href') && link.getAttribute('href') !== '#') {
+                    prepareMp3Download(link);
+                }
+            });
+        });
+
         window.exportM4B = async () => {
             const statusEl = document.getElementById('m4b-status');
             const perChunk = document.getElementById('m4b-per-chunk').checked;
@@ -2590,10 +2627,11 @@
                         if (!status.running) {
                             clearInterval(poll);
                             if (status.logs.some(l => l.includes("complete"))) {
-                                statusEl.innerHTML = '<span class="text-success"><i class="fas fa-check me-1"></i>Done!</span>';
+                                const m4bName = status.filename || 'audiobook.m4b';
+                                statusEl.innerHTML = `<span class="text-success"><i class="fas fa-check me-1"></i>Done: ${escapeHtml(m4bName)}</span>`;
                                 const a = document.createElement('a');
                                 a.href = `/api/audiobook_m4b?t=${Date.now()}`;
-                                a.download = 'audiobook.m4b';
+                                a.download = m4bName;
                                 document.body.appendChild(a);
                                 a.click();
                                 document.body.removeChild(a);
@@ -2629,7 +2667,7 @@
                             const audio = document.getElementById('main-audio');
                             audio.src = `/api/audiobook?t=${new Date().getTime()}`;
                             document.getElementById('audio-player-container').style.display = 'block';
-                            document.getElementById('download-link').href = audio.src;
+                            prepareMp3Download(document.getElementById('download-link'));
                         }
                         // Refresh editor chunks when script generation or review completes
                         if ((taskName === 'script' || taskName === 'review') && status.logs.some(l => l.includes("completed successfully"))) {

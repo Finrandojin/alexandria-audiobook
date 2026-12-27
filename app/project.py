@@ -538,6 +538,98 @@ class ProjectManager:
 
         return True, zip_path
 
+    @staticmethod
+    def _sanitize_output_name(name, max_bytes=180):
+        """Make a human-readable filename component (keeps spaces and case)."""
+        name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', ' ', name or "")
+        name = re.sub(r"\s+", " ", name).strip(" .")
+        while len(name.encode("utf-8")) > max_bytes:
+            name = name[:-1].rstrip(" .")
+        return name
+
+    def _output_filename(self, metadata, chapter_titles=None, extension="m4b"):
+        """Build an audiobook filename: "Author - Title[ - Chapters].<ext>"."""
+        author = (metadata.get("author") or "").strip()
+        title = (metadata.get("title") or "").strip()
+
+        parts = [part for part in (author, title) if part]
+        base = self._sanitize_output_name(" - ".join(parts), max_bytes=120) or "Audiobook"
+
+        if chapter_titles:
+            chapters = ", ".join(
+                self._sanitize_output_name(chapter, max_bytes=40) for chapter in chapter_titles
+            )
+            chapters = self._sanitize_output_name(chapters, max_bytes=95)
+            if chapters:
+                base = self._sanitize_output_name(f"{base} - {chapters}", max_bytes=220)
+
+        return f"{base}.{extension.lstrip('.')}"
+
+    def _m4b_output_filename(self, metadata, chapter_titles=None):
+        return self._output_filename(metadata, chapter_titles, "m4b")
+
+    def audiobook_output_filename(self, metadata, extension):
+        """Build the download filename for an already merged audiobook."""
+        chapter_titles = self._partial_export_chapters(self.load_chunks())
+        return self._output_filename(metadata, chapter_titles, extension)
+
+    def _chunk_has_audio(self, chunk):
+        path = chunk.get("audio_path")
+        return bool(path) and os.path.exists(os.path.join(self.root_dir, path))
+
+    def _partial_export_chapters(self, all_chunks):
+        """Chapter names covered by a partially rendered export.
+
+        Returns an empty list when every chunk has audio (complete book) or when
+        no chapter headings could be detected.
+        """
+        rendered = [self._chunk_has_audio(chunk) for chunk in all_chunks]
+        if not rendered or all(rendered):
+            return []
+
+        groups = self._chapter_groups(all_chunks)
+        if not groups:
+            return []
+
+        return [
+            title for title, start, end in groups
+            if any(rendered[start:end + 1])
+        ]
+
+    def _chapter_groups(self, chunks):
+        """Group chunks into (title, start_index, end_index) using heading detection."""
+        heading_indices = [
+            index for index, chunk in enumerate(chunks)
+            if self._is_heading(chunk.get("text", ""))
+        ]
+        if not heading_indices:
+            return []
+
+        groups = []
+        if heading_indices[0] > 0:
+            groups.append(("Introduction", 0, heading_indices[0] - 1))
+
+        for position, heading_index in enumerate(heading_indices):
+            title = (chunks[heading_index].get("text") or "").strip()
+            if len(title) > 120:
+                title = title[:117] + "..."
+            end = (heading_indices[position + 1] - 1
+                   if position + 1 < len(heading_indices)
+                   else len(chunks) - 1)
+            groups.append((title, heading_index, end))
+
+        return groups
+
+    @classmethod
+    def _is_heading(cls, text):
+        """True when the text looks like a chapter/section heading."""
+        text = (text or "").strip()
+        if not text:
+            return False
+        if cls._HEADING_RE.match(text):
+            return True
+        return len(text) < 80 and '"' not in text and bool(cls._HEADING_RE.search(text))
+
     def merge_m4b(self, per_chunk_chapters=False, metadata=None):
         """Merge audio chunks into an M4B audiobook with chapter markers.
 
@@ -548,9 +640,11 @@ class ProjectManager:
                 description, cover_path (absolute path to cover image).
 
         Returns:
-            tuple: (success: bool, message: str)
+            tuple: (success: bool, message: str) where message is the filename
+            on success and an error message on failure.
         """
         metadata = metadata or {}
+        all_chunks = self.load_chunks()
         chunks_with_audio = self._load_chunks_with_audio()
         if not chunks_with_audio:
             return False, "No audio segments found"
@@ -576,7 +670,12 @@ class ProjectManager:
 
         temp_wav = os.path.join(self.root_dir, "temp_m4b_combined.wav")
         meta_path = os.path.join(self.root_dir, "temp_m4b_meta.txt")
-        output_path = os.path.join(self.root_dir, "audiobook.m4b")
+        chapter_titles = self._partial_export_chapters(all_chunks)
+        output_filename = self._m4b_output_filename(metadata, chapter_titles)
+        output_path = os.path.join(self.root_dir, output_filename)
+        if chapter_titles:
+            print(f"  M4B: partial export ({len(chunks_with_audio)}/{len(all_chunks)} chunks), "
+                  f"chapters: {', '.join(chapter_titles)}")
 
         try:
             final_audio.export(temp_wav, format="wav")
@@ -634,7 +733,7 @@ class ProjectManager:
                     except OSError:
                         pass
 
-        return True, "audiobook.m4b"
+        return True, output_filename
 
     @staticmethod
     def _escape_ffmeta(text):
@@ -668,14 +767,10 @@ class ProjectManager:
             return chapters
 
         # Smart grouping: detect chapter headings
-        heading_indices = []
-        for i, (chunk, segment, start_ms) in enumerate(timeline):
-            text = chunk.get("text", "").strip()
-            # Short structural text (likely a heading) or starts with heading keyword
-            if self._HEADING_RE.match(text):
-                heading_indices.append(i)
-            elif len(text) < 80 and '"' not in text and text and self._HEADING_RE.search(text):
-                heading_indices.append(i)
+        heading_indices = [
+            index for index, (chunk, _segment, _start) in enumerate(timeline)
+            if self._is_heading(chunk.get("text", ""))
+        ]
 
         # If no headings detected, fall back to per-chunk
         if not heading_indices:
